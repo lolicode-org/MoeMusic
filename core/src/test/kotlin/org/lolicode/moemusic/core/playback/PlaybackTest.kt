@@ -33,6 +33,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.*
 
 // ---------------------------------------------------------------------------
@@ -2072,6 +2073,113 @@ class ServerPlaybackControllerTest {
         } finally {
             PluginManager.musicSources -= limitedSource
             PluginManager.musicSources -= healthySource
+        }
+    }
+
+    @Test
+    fun `autoResume refreshes expired URL asynchronously and honors early autoPause`() {
+        val sourceId = "async-autoresume-source"
+        val refreshStarted = CountDownLatch(1)
+        val allowRefreshFinish = CountDownLatch(1)
+        val resolveCalls = AtomicInteger(0)
+        val nowEpoch = AtomicLong(1_700_000_000_000L)
+        val nowNanos = AtomicLong(1_000_000_000L)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                val call = resolveCalls.incrementAndGet()
+                if (call == 1) {
+                    refreshStarted.countDown()
+                    allowRefreshFinish.await(5, TimeUnit.SECONDS)
+                }
+                return PlaybackResolution(
+                    PlaybackResource("https://cdn.example.com/${track.id}-$call.mp3") {
+                        expiresAtEpochMs = nowEpoch.get() + 3_600_000L
+                    }
+                )
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            ctrl.epochMillisClock = { nowEpoch.get() }
+            ctrl.nanoClock = { nowNanos.get() }
+
+            val track = SAMPLE_TRACK.copy { id = "async-1"; this.sourceId = sourceId }
+            ctrl.play(
+                track,
+                PlaybackResource("https://cdn.example.com/initial.mp3") {
+                    expiresAtEpochMs = nowEpoch.get() + 600_000L
+                }
+            )
+            ctrl.autoPause()
+            // Advance past pre-expiry refresh deadline so autoResume needs an upstream refresh.
+            nowEpoch.addAndGet(550_000L)
+            nowNanos.addAndGet(550_000L * 1_000_000L)
+
+            // autoResume must return immediately without blocking on the gated resolve().
+            ctrl.autoResume()
+            assertTrue(refreshStarted.await(1, TimeUnit.SECONDS), "async refresh should start on background scope")
+            assertTrue(ctrl.currentContext?.state is PlaybackState.Paused)
+
+            // Simulate last listener leaving before refresh completes -> cancel pending auto-resume.
+            ctrl.autoPause()
+            allowRefreshFinish.countDown()
+            Thread.sleep(150)
+            assertTrue(
+                ctrl.currentContext?.state is PlaybackState.Paused,
+                "cancelled autoResume must not resume playback after listeners left",
+            )
+
+            // Next listener joining triggers autoResume again and succeeds cleanly.
+            nowEpoch.addAndGet(3_600_000L)
+            nowNanos.addAndGet(3_600_000L * 1_000_000L)
+            ctrl.autoResume()
+            assertTrue(awaitCondition(timeoutMs = 1_500) { ctrl.currentContext?.state is PlaybackState.Playing })
+            assertEquals("https://cdn.example.com/async-1-2.mp3", ctrl.currentContext?.playback?.url)
+        } finally {
+            allowRefreshFinish.countDown()
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `playback cache does not store blank or policy-blocked URLs and clamps huge expiresAt`() = runBlocking {
+        val sourceId = "cache-policy-source"
+        val resolveCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                val call = resolveCalls.incrementAndGet()
+                val url = when (call) {
+                    1 -> "http://127.0.0.1/blocked.mp3" // blocked by private-address media policy
+                    else -> "https://cdn.example.com/allowed-$call.mp3"
+                }
+                return PlaybackResolution(
+                    PlaybackResource(url) {
+                        expiresAtEpochMs = Long.MAX_VALUE
+                    }
+                )
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            val track = SAMPLE_TRACK.copy { id = "policy-track"; this.sourceId = sourceId }
+            assertFailsWith<UserFacingException> {
+                ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            }
+            assertEquals(1, resolveCalls.get())
+
+            // Second attempt must NOT reuse the blocked URL from cache; it should re-resolve and succeed.
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals(2, resolveCalls.get())
+            assertEquals("https://cdn.example.com/allowed-2.mp3", ctrl.currentContext?.playback?.url)
+            assertFalse(ctrl.needsPlaybackRefreshNow(), "huge expiresAtEpochMs must not overflow to an immediate refresh")
+        } finally {
+            PluginManager.musicSources -= source
         }
     }
 }

@@ -219,6 +219,10 @@ object ServerRuntimeCoordinator {
         ModConfigManager.reload(configDir)
         Localization.validateConfiguredDefaultLanguage()
         val pluginReport = PluginManager.reloadConfigFilesFromDisk()
+        if (::playbackController.isInitialized) {
+            playbackController.clearPlaybackCache()
+        }
+        SourceUpstreamGuard.clear()
         val builtinSections = applyReloadableServerConfig(refreshAutoplayIfNeeded = false)
         refreshAutoplayRuntime()
         return pluginReloadReport(builtinSections, pluginReport)

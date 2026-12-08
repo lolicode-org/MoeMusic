@@ -19,6 +19,8 @@ import org.lolicode.moemusic.api.service.*
 import org.lolicode.moemusic.core.plugin.PluginConfigIO
 import org.lolicode.moemusic.core.plugin.resetPluginTestState
 import org.lolicode.moemusic.core.protocol.PacketId
+import org.lolicode.moemusic.core.source.SourceOperationBucket
+import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import org.lolicode.moemusic.core.transport.NetworkChannel
 import java.nio.file.Files
 import java.util.*
@@ -149,6 +151,26 @@ class ServerRuntimeCoordinatorTest {
                 listOf("plugin:new-playlist", "filter", "autoplay:new-playlist"),
                 synchronized(events) { events.toList() },
             )
+        } finally {
+            configDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `reloadServerConfigFromDisk clears upstream circuit breaker state`() {
+        val configDir = Files.createTempDirectory("moemusic-runtime-reload-breaker-test")
+        try {
+            ServerRuntimeCoordinator.serverInit(
+                channel = NoopNetworkChannel,
+                configDir = configDir,
+                pluginServicesFactory = { _, _, _ -> testPluginServices },
+            )
+            SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK)
+            assertTrue(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
+
+            ServerRuntimeCoordinator.reloadServerConfigFromDisk()
+
+            assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
         } finally {
             configDir.toFile().deleteRecursively()
         }

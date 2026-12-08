@@ -183,6 +183,9 @@ internal class Singleflight<K : Any, V> {
                 created.complete(value)
                 value
             } catch (t: Throwable) {
+                // Remove before failing so cancelled-leader followers immediately create a fresh flight
+                // instead of spinning on the already-cancelled deferred.
+                inFlight.remove(key, created)
                 created.completeExceptionally(t)
                 throw t
             } finally {

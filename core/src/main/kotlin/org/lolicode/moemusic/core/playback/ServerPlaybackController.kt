@@ -115,6 +115,10 @@ class ServerPlaybackController(
             ): Boolean = size > MAX_PLAYBACK_CACHE_ENTRIES
         }
 
+    private val autoResumeLock = Any()
+    private var autoResumeJob: Job? = null
+    private var autoResumeGeneration: Long = 0L
+
     @Volatile
     private var advancingGeneration: Long? = null
     private val advanceLock = Any()
@@ -431,6 +435,7 @@ class ServerPlaybackController(
                 return playFailed(finalTrack, fromAutoplay, playbackVerdict.reason)
             }
         }
+        cancelPendingAutoResume()
         startGeneration += 1
         val serverStartMonotonic = System.nanoTime() + BUFFER_NS
         val msg = PlaybackSnapshotPush(
@@ -495,13 +500,14 @@ class ServerPlaybackController(
     }
 
     private fun pause(automatic: Boolean) {
+        cancelPendingAutoResume()
+        if (!automatic) {
+            isAutoPaused = false
+        }
         val ctx = currentContext ?: return
         if (ctx.state !is PlaybackState.Playing) return
         val positionMs = ((System.nanoTime() - ctx.serverStartMonotonic) / 1_000_000L).coerceAtLeast(0L)
         cancelAdvanceJob()
-        if (!automatic) {
-            isAutoPaused = false
-        }
         val msg = StateUpdate(
             state = PlaybackStateProto.PAUSED,
             position_ms = positionMs,
@@ -542,6 +548,7 @@ class ServerPlaybackController(
      * cancelled here and rebuilt only when playback resumes.
      */
     fun autoPause() {
+        cancelPendingAutoResume()
         val ctx = currentContext ?: return
         if (ctx.state !is PlaybackState.Playing || isAutoPaused) return
         pause(automatic = true)
@@ -550,11 +557,39 @@ class ServerPlaybackController(
 
     /**
      * Resume playback after an [autoPause]. No-op if not currently auto-paused.
+     *
+     * When the paused track's URL needs an upstream refresh, the refresh runs asynchronously on
+     * [scope] so caller threads (such as server packet handlers on first client join) do not block
+     * on network I/O. If all listeners leave before the refresh completes, [autoPause] cancels the
+     * pending auto-resume while preserving [isAutoPaused].
      */
     fun autoResume() {
         if (!isAutoPaused) return
-        isAutoPaused = false
-        resume(automatic = true)
+        if (!needsPlaybackRefreshNow(allowWhenPaused = true)) {
+            cancelPendingAutoResume()
+            isAutoPaused = false
+            resume(automatic = true)
+            return
+        }
+        val trackSessionId = currentTrackSessionId
+        val generation: Long
+        synchronized(autoResumeLock) {
+            if (!isAutoPaused) return
+            autoResumeJob?.cancel()
+            autoResumeGeneration += 1
+            generation = autoResumeGeneration
+            autoResumeJob = scope.launch {
+                val refreshed = refreshCurrentPlaybackIfDueSuspend("resume") ?: return@launch
+                synchronized(autoResumeLock) {
+                    if (!isAutoPaused || autoResumeGeneration != generation || currentTrackSessionId != trackSessionId) {
+                        return@launch
+                    }
+                    isAutoPaused = false
+                    autoResumeJob = null
+                }
+                finishResume(refreshed, automatic = true)
+            }
+        }
     }
 
     /**
@@ -562,6 +597,8 @@ class ServerPlaybackController(
      * then broadcasts [StateUpdate].
      */
     override fun resume() {
+        cancelPendingAutoResume()
+        isAutoPaused = false
         resume(automatic = false)
     }
 
@@ -574,6 +611,10 @@ class ServerPlaybackController(
         }
 
         val refreshReadyContext = refreshCurrentPlaybackIfDue("resume") ?: return
+        finishResume(refreshReadyContext, automatic)
+    }
+
+    private fun finishResume(refreshReadyContext: TrackContext, automatic: Boolean) {
         val pausePos = (refreshReadyContext.state as? PlaybackState.Paused)?.positionMs ?: return
         autoStartPolicy = AutoStartPolicy.ALLOWED
         val anchorServerMonotonic = System.nanoTime()
@@ -1119,6 +1160,7 @@ class ServerPlaybackController(
     }
 
     private fun stop(manual: Boolean) {
+        cancelPendingAutoResume()
         val stoppedTrack = currentContext?.track ?: return
         cancelAdvanceJob()
         isAutoPaused = false
@@ -1203,6 +1245,14 @@ class ServerPlaybackController(
     private fun cancelAdvanceJob() {
         advanceJob?.cancel()
         advanceJob = null
+    }
+
+    private fun cancelPendingAutoResume() {
+        synchronized(autoResumeLock) {
+            autoResumeGeneration += 1
+            autoResumeJob?.cancel()
+            autoResumeJob = null
+        }
     }
 
     private fun refreshCurrentPlaybackIfDue(reason: String): TrackContext? {
@@ -1312,6 +1362,9 @@ class ServerPlaybackController(
     }
 
     private fun cachePlaybackResolutionIfEligible(key: PlaybackCacheKey, resolution: PlaybackResolution) {
+        val url = resolution.playback.url
+        if (url.isBlank()) return
+        if (MediaUrlPolicy.evaluate(url, serverOutboundPolicy()) !is MediaUrlPolicyResult.Allow) return
         val expiresAtEpochMs = resolution.playback.expiresAtEpochMs ?: return
         val nowEpochMs = epochMillisClock()
         val remainingMs = expiresAtEpochMs - nowEpochMs
@@ -1347,10 +1400,16 @@ class ServerPlaybackController(
             playback.expiresAtEpochMs != null -> {
                 val remainingMs = (playback.expiresAtEpochMs!! - nowEpochMs).coerceAtLeast(0L)
                 val freshForMs = (remainingMs - computePreExpiryMarginMs(remainingMs)).coerceAtLeast(0L)
-                nowNanos + freshForMs * 1_000_000L
+                addClampedNanos(nowNanos, freshForMs)
             }
             else -> nowNanos + playbackRefreshCooldownNanos
         }
+    }
+
+    private fun addClampedNanos(nowNanos: Long, deltaMs: Long): Long {
+        val clampedMs = deltaMs.coerceIn(0L, Long.MAX_VALUE / 1_000_000L)
+        val deltaNanos = clampedMs * 1_000_000L
+        return if (nowNanos > Long.MAX_VALUE - deltaNanos) Long.MAX_VALUE else nowNanos + deltaNanos
     }
 
     private fun markCurrentPlaybackRefreshFailed(
