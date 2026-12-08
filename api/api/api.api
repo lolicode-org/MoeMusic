@@ -81,6 +81,7 @@ public abstract interface class org/lolicode/moemusic/api/IdentifierResolvableMu
 public final class org/lolicode/moemusic/api/IdentifierResolvableMusicSource$DefaultImpls {
 	public static fun getAutoplayTracks (Lorg/lolicode/moemusic/api/IdentifierResolvableMusicSource;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static fun getDisplayName (Lorg/lolicode/moemusic/api/IdentifierResolvableMusicSource;)Lorg/lolicode/moemusic/api/LocalizedText;
+	public static fun getSupportsAutoplay (Lorg/lolicode/moemusic/api/IdentifierResolvableMusicSource;)Z
 	public static fun getSupportsDeferredMetadataRefresh (Lorg/lolicode/moemusic/api/IdentifierResolvableMusicSource;)Z
 	public static fun getTrackInfo (Lorg/lolicode/moemusic/api/IdentifierResolvableMusicSource;Ljava/lang/String;Lorg/lolicode/moemusic/api/MoeMusicUser;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static fun isFallbackResolver (Lorg/lolicode/moemusic/api/IdentifierResolvableMusicSource;)Z
@@ -180,6 +181,7 @@ public abstract interface class org/lolicode/moemusic/api/MusicSource {
 	public fun getAutoplayTracks (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun getDisplayName ()Lorg/lolicode/moemusic/api/LocalizedText;
 	public abstract fun getId ()Ljava/lang/String;
+	public fun getSupportsAutoplay ()Z
 	public fun getSupportsDeferredMetadataRefresh ()Z
 	public fun getTrackInfo (Ljava/lang/String;Lorg/lolicode/moemusic/api/MoeMusicUser;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun getTrackInfo$default (Lorg/lolicode/moemusic/api/MusicSource;Ljava/lang/String;Lorg/lolicode/moemusic/api/MoeMusicUser;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
@@ -192,6 +194,7 @@ public abstract interface class org/lolicode/moemusic/api/MusicSource {
 public final class org/lolicode/moemusic/api/MusicSource$DefaultImpls {
 	public static fun getAutoplayTracks (Lorg/lolicode/moemusic/api/MusicSource;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static fun getDisplayName (Lorg/lolicode/moemusic/api/MusicSource;)Lorg/lolicode/moemusic/api/LocalizedText;
+	public static fun getSupportsAutoplay (Lorg/lolicode/moemusic/api/MusicSource;)Z
 	public static fun getSupportsDeferredMetadataRefresh (Lorg/lolicode/moemusic/api/MusicSource;)Z
 	public static fun getTrackInfo (Lorg/lolicode/moemusic/api/MusicSource;Ljava/lang/String;Lorg/lolicode/moemusic/api/MoeMusicUser;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static synthetic fun getTrackInfo$default (Lorg/lolicode/moemusic/api/MusicSource;Ljava/lang/String;Lorg/lolicode/moemusic/api/MoeMusicUser;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
@@ -220,6 +223,7 @@ public abstract interface class org/lolicode/moemusic/api/SearchableMusicSource 
 public final class org/lolicode/moemusic/api/SearchableMusicSource$DefaultImpls {
 	public static fun getAutoplayTracks (Lorg/lolicode/moemusic/api/SearchableMusicSource;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static fun getDisplayName (Lorg/lolicode/moemusic/api/SearchableMusicSource;)Lorg/lolicode/moemusic/api/LocalizedText;
+	public static fun getSupportsAutoplay (Lorg/lolicode/moemusic/api/SearchableMusicSource;)Z
 	public static fun getSupportsDeferredMetadataRefresh (Lorg/lolicode/moemusic/api/SearchableMusicSource;)Z
 	public static fun getTrackInfo (Lorg/lolicode/moemusic/api/SearchableMusicSource;Ljava/lang/String;Lorg/lolicode/moemusic/api/MoeMusicUser;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public static fun resolveSelection (Lorg/lolicode/moemusic/api/SearchableMusicSource;Ljava/lang/String;Lorg/lolicode/moemusic/api/MoeMusicUser;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;

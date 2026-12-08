@@ -158,6 +158,19 @@ public interface MusicSource {
     public val supportsDeferredMetadataRefresh: Boolean
         get() = true
 
+    /**
+     * Whether this source currently contributes tracks to server autoplay via [getAutoplayTracks].
+     *
+     * Defaults to `true` for backward compatibility with existing plugins. Sources that never
+     * supply autoplay tracks (such as direct HTTP or single-track URL resolvers) should override
+     * this to `false`. Sources whose autoplay depends on optional user configuration (for example
+     * a playlist or favorite collection ID) may return `false` dynamically when unconfigured so
+     * core does not treat them as fallback autoplay providers while other autoplay sources are
+     * cooled down.
+     */
+    public val supportsAutoplay: Boolean
+        get() = true
+
 
     /**
      * Resolves [track] to a direct, playable client resource plus an optional resolve-time metadata
