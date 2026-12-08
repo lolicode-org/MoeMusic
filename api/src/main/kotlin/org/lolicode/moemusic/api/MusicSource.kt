@@ -145,6 +145,19 @@ public interface MusicSource {
     public val displayName: LocalizedText
         get() = LocalizedText.plain(id)
 
+    /**
+     * Whether core should invoke [getTrackInfo] immediately before playback starts when
+     * [TrackInfo.lyricsFetched] is `false` to enrich deferred metadata such as synchronized lyrics.
+     *
+     * Defaults to `true` for backward compatibility with existing lyric-capable sources. Sources
+     * that do not provide deferred lyrics or extra play-time metadata through [getTrackInfo] should
+     * override this to `false` to avoid redundant upstream lookups. Core will still consult
+     * [getTrackInfo] when essential playback metadata (such as a positive [TrackInfo.durationMs])
+     * is missing.
+     */
+    public val supportsDeferredMetadataRefresh: Boolean
+        get() = true
+
 
     /**
      * Resolves [track] to a direct, playable client resource plus an optional resolve-time metadata

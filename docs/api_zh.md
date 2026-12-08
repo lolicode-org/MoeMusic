@@ -260,7 +260,8 @@ ctx.eventBus.subscribe<OnTrackSubmitted> { event ->
 - 若某条结果直接对应确定的曲目，必须使用 [SelectionEntryKind.TRACK](../api/src/main/kotlin/org/lolicode/moemusic/api/model/Search.kt#L30)，并将最终稳定的 `TrackInfo.id` 填入 `selectionId`。
 - 若某条结果是专辑、歌单等中间容器，可使用 `CONTAINER` 或 `UNKNOWN`（若平台方未提供足够的信息判断是否是容器），随后通过 `resolveSelection(...)` 展开。
 - `getTrackInfo(...)`：若曲目不存在，应返回 `UserResult.Success(null)`；若为预期内的拒绝操作，应返回 `UserResult.Error`；只有当本次查找必须异常中止时，才应当抛出异常。
-- `resolve(...)`：返回 [PlaybackResolution](../api/src/main/kotlin/org/lolicode/moemusic/api/model/PlaybackResolution.kt) 的播放解析入口。同一首曲目在恢复播放、跳转进度或新玩家同步时可能会被多次解析，因此播放地址应视为可重新签发的资源。
+- `resolve(...)`：返回 [PlaybackResolution](../api/src/main/kotlin/org/lolicode/moemusic/api/model/PlaybackResolution.kt) 的播放解析入口。同一首曲目在恢复播放、跳转进度或新玩家同步时可能会被多次解析，因此播放地址应视为可重新签发的资源。如果上游提供了播放链接过期时间戳，请填入 `PlaybackResource.expiresAtEpochMs`，以便核心仅在临近过期时再刷新并在有效期内复用；静态不过期的直链可设置 `PlaybackResource.neverExpires = true`。
+- `supportsDeferredMetadataRefresh`：默认为 `true`，以兼容依赖起播前通过 `getTrackInfo(...)` 补全歌词的音源。不提供延迟歌词/扩展元数据的音源应将其覆写为 `false`，避免起播前重复请求上游（曲目缺失 `durationMs` 等必要信息时，核心仍会按需补查 `getTrackInfo(...)`）。
 - 若签发播放地址的同一次请求还能拿到当前曲目的额外元数据，可通过 `PlaybackResolution.trackPatch` 回传一个针对 TrackInfo 的补丁，例如响度信息或歌词。
 - `resolveIdentifier(...)`：对于非本音源支持的输入，应返回 `Pass` 以允许其他音源尝试解析；对于预期内的拒绝（确定指向本音源，但权限不足、格式错误、目标无效等），应返回 `Blocked` 以阻断传递并返回结果；对于确定的曲目，应返回 `Resolved`；对于需要进一步展开选择的容器，应返回 `Choices`。
 - 类似于通用 HTTP 解析器这类泛用解析器，应设置 `isFallbackResolver = true`，以便让针对特定平台的分享链接解析器优先尝试解析。
