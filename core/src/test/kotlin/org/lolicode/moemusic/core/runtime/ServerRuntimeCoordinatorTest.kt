@@ -130,7 +130,12 @@ class ServerRuntimeCoordinatorTest {
                 configDir = configDir,
                 pluginServicesFactory = { _, _, _ -> testPluginServices },
             )
-            assertTrue(initialFetch.await(3, TimeUnit.SECONDS), "initial autoplay fetch should run")
+            assertFalse(
+                initialFetch.await(150, TimeUnit.MILLISECONDS),
+                "idle server without audience should defer initial autoplay fetch",
+            )
+            ServerRuntimeCoordinator.ensureNativeAudienceLease()
+            assertTrue(initialFetch.await(3, TimeUnit.SECONDS), "first audience lease should trigger initial autoplay fetch")
 
             val configFile = PluginConfigIO.fileFor(configDir, plugin)
             PluginConfigIO.save(configFile, TestConfig(playlistId = "new-playlist"), TestConfig::class)
@@ -139,7 +144,7 @@ class ServerRuntimeCoordinatorTest {
 
             ServerRuntimeCoordinator.reloadServerConfigFromDisk()
 
-            assertTrue(reloadFetch.await(3, TimeUnit.SECONDS), "reload should refresh autoplay")
+            assertTrue(reloadFetch.await(3, TimeUnit.SECONDS), "reload should refresh autoplay while audience is active")
             assertEquals(
                 listOf("plugin:new-playlist", "filter", "autoplay:new-playlist"),
                 synchronized(events) { events.toList() },

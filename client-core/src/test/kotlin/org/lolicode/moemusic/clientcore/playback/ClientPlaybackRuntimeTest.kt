@@ -354,6 +354,47 @@ class ClientPlaybackRuntimeTest {
     }
 
     @Test
+    fun `paused playback snapshot does not pre-open upstream audio stream until resumed`() {
+        val harness = harness()
+        harness.acceptWelcome()
+        val pausedPush = PlaybackSnapshotPush(
+            reason = PlaybackSnapshotPushReason.PLAYBACK_SNAPSHOT_PUSH_REASON_CATCH_UP,
+            snapshot = PlaybackSnapshot(
+                track = TrackInfoProto(
+                    source_id = "bilibili",
+                    id = "BV1test",
+                    title = "Paused Track",
+                    duration_ms = 180_000L,
+                ),
+                playback = PlaybackResourceProto(
+                    url = "https://example.test/old.m4s",
+                ),
+                state = PlaybackStateProto.PAUSED,
+                position_ms = 25_000L,
+                position_anchor_server_monotonic = 0L,
+            ),
+        )
+
+        harness.runtime.handlePlaybackSnapshotPush(pausedPush)
+
+        val pausedState = assertIs<PlaybackState.Paused>(harness.runtime.currentContext?.state)
+        assertEquals(25_000L, pausedState.positionMs)
+        assertTrue(harness.platform.audio.plays.isEmpty(), "paused catch-up snapshot should not open an upstream audio stream")
+
+        harness.runtime.handleStateUpdate(
+            StateUpdate(
+                state = PlaybackStateProto.PLAYING,
+                position_ms = 25_000L,
+                playback = PlaybackResourceProto(url = "https://example.test/refreshed.m4s"),
+            )
+        )
+
+        assertEquals(1, harness.platform.audio.plays.size)
+        assertEquals("https://example.test/refreshed.m4s", harness.platform.audio.plays.single().playback.url)
+        assertEquals(25_000L, harness.platform.audio.plays.single().seekMs)
+    }
+
+    @Test
     fun `local playback load failure retries current track`() = runBlocking {
         val harness = harness(localPlaybackRetryDelaysMs = listOf(1L))
         harness.acceptWelcome()

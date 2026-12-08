@@ -9,6 +9,7 @@ import org.lolicode.moemusic.core.playback.ServerPlaybackController
  */
 internal class PlaybackAudienceLeaseCoordinator(
     private val playbackController: ServerPlaybackController,
+    private val onFirstAudience: (() -> Unit)? = null,
 ) {
 
     private var sessionGeneration: Long = 0L
@@ -39,6 +40,7 @@ internal class PlaybackAudienceLeaseCoordinator(
         val firstAudience = heldLeases.isEmpty()
         heldLeases[token] = owner
         if (firstAudience) {
+            onFirstAudience?.invoke()
             playbackController.autoResume()
             playbackController.startNextIfStopped()
         }

@@ -1,5 +1,6 @@
 package org.lolicode.moemusic.core.source
 
+import kotlinx.coroutines.CancellationException
 import org.lolicode.moemusic.api.FilterBlockException
 import org.lolicode.moemusic.api.LocalizedText
 import org.lolicode.moemusic.api.MoeMusicUser
@@ -38,6 +39,14 @@ class SearchServiceImpl(
 ) : ISearchService {
 
     private val logger = LoggerFactory.getLogger(SearchServiceImpl::class.java)
+    private val searchSingleflight = Singleflight<SearchFlightKey, UserResult<SearchResult>>()
+
+    private data class SearchFlightKey(
+        val sourceId: String,
+        val query: String,
+        val limit: Int,
+        val offset: Int,
+    )
 
     override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): SearchResult =
         searchWithOutcome(query, submitter)
@@ -93,7 +102,35 @@ class SearchServiceImpl(
 
         enforceQueryContentFilter(effectiveQuery, submitter)
 
-        val result = runCatching { resolvedSource.search(effectiveQuery, submitter) }.getOrElse { e ->
+        if (SourceUpstreamGuard.isOpen(resolvedSource.id, SourceOperationBucket.SEARCH)) {
+            return complete(
+                effectiveQuery,
+                entries = emptyList(),
+                total = 0,
+                hasMore = false,
+                sourceId = resolvedSource.id,
+                failure = SourceUpstreamGuard.rateLimitMessage(),
+                submitter = submitter,
+            )
+        }
+
+        val flightKey = SearchFlightKey(
+            sourceId = resolvedSource.id,
+            query = effectiveQuery.query.trim(),
+            limit = effectiveQuery.limit,
+            offset = effectiveQuery.offset,
+        )
+
+        val result = try {
+            searchSingleflight.execute(flightKey) {
+                resolvedSource.search(effectiveQuery, submitter)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                SourceUpstreamGuard.recordRateLimit(resolvedSource.id, SourceOperationBucket.SEARCH)
+            }
             logger.warn("Search failed for source '{}': {}", resolvedSource.id, e.message)
             return complete(
                 effectiveQuery,
@@ -107,8 +144,14 @@ class SearchServiceImpl(
         }
 
         val searchResult = when (result) {
-            is UserResult.Success -> result.value
+            is UserResult.Success -> {
+                SourceUpstreamGuard.recordSuccess(resolvedSource.id, SourceOperationBucket.SEARCH)
+                result.value
+            }
             is UserResult.Error -> {
+                if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
+                    SourceUpstreamGuard.recordRateLimit(resolvedSource.id, SourceOperationBucket.SEARCH)
+                }
                 return complete(
                     effectiveQuery,
                     entries = emptyList(),

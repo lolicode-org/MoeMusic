@@ -1,5 +1,9 @@
 package org.lolicode.moemusic.core.source
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.lolicode.moemusic.api.*
 import org.lolicode.moemusic.api.event.OnSearchCompleted
@@ -11,6 +15,7 @@ import org.lolicode.moemusic.core.contentfilter.ContentFilterRuntime
 import org.lolicode.moemusic.core.plugin.PluginManager
 import org.lolicode.moemusic.core.testing.TestUser
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
 class SearchServiceImplTest {
@@ -21,9 +26,15 @@ class SearchServiceImplTest {
 
     @BeforeTest
     fun resetConfig() {
+        SourceUpstreamGuard.resetForTests()
         val config = MoeMusicConfig()
         ModConfigManager.save(config)
         ContentFilterRuntime.applyConfig(config)
+    }
+
+    @AfterTest
+    fun resetGuardAfter() {
+        SourceUpstreamGuard.resetForTests()
     }
 
     @Test
@@ -333,5 +344,70 @@ class SearchServiceImplTest {
         assertTrue(outcome.entries.isEmpty())
         assertEquals(45, outcome.total)
         assertFalse(outcome.hasMore)
+    }
+
+    @Test
+    fun `search rate limit opens search circuit breaker without opening playback bucket`() = runBlocking {
+        val calls = AtomicInteger(0)
+        val source = object : MusicSource, SearchableMusicSource {
+            override val id: String = "rate-limited-search"
+
+            override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): UserResult<SearchResult> {
+                calls.incrementAndGet()
+                throw SourceRateLimitException()
+            }
+
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+        }
+
+        val service = SearchServiceImpl(listOf(source))
+        val first = service.searchWithOutcome(SearchQuery(query = "test", sourceId = source.id))
+        val second = service.searchWithOutcome(SearchQuery(query = "other", sourceId = source.id))
+
+        assertEquals(1, calls.get(), "second search during cooldown should fast-fail without calling upstream")
+        assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), first.failure)
+        assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), second.failure)
+        assertTrue(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.SEARCH))
+        assertFalse(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK))
+    }
+
+    @Test
+    fun `concurrent identical searches coalesce via singleflight`() = runBlocking {
+        val calls = AtomicInteger(0)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val source = object : MusicSource, SearchableMusicSource {
+            override val id: String = "coalesce-search"
+
+            override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): UserResult<SearchResult> {
+                calls.incrementAndGet()
+                entered.complete(Unit)
+                release.await()
+                return UserResult.Success(
+                    SearchResult(
+                        entries = listOf(
+                            SelectionEntry("track-1", "Track 1", listOf("Artist").toArtistInfos(), 60_000) { sourceId = "coalesce-search" }
+                        ),
+                        sourceId = id,
+                        total = 1,
+                    )
+                )
+            }
+
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+        }
+
+        val service = SearchServiceImpl(listOf(source))
+        val jobs = (1..4).map {
+            async(Dispatchers.Default) {
+                service.searchWithOutcome(SearchQuery(query = "same", sourceId = source.id, limit = 10, offset = 0))
+            }
+        }
+        entered.await()
+        release.complete(Unit)
+
+        val outcomes = jobs.awaitAll()
+        assertEquals(1, calls.get())
+        assertTrue(outcomes.all { it.entries.single().selectionId == "track-1" })
     }
 }

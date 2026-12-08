@@ -1,5 +1,6 @@
 package org.lolicode.moemusic.core.source
 
+import kotlinx.coroutines.CancellationException
 import org.lolicode.moemusic.api.IdentifierResolvableMusicSource
 import org.lolicode.moemusic.api.service.IdentifierResolutionOutcome
 import org.lolicode.moemusic.api.IdentifierResolutionResult
@@ -56,9 +57,20 @@ class IdentifierResolutionService(
 
         for (pass in listOf(specific, fallback)) {
             for (source in pass) {
-                when (val result = source.resolveIdentifier(input, submitter)) {
+                val result = try {
+                    source.resolveIdentifier(input, submitter)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                        SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                    }
+                    throw e
+                }
+                when (result) {
                     IdentifierResolutionResult.Pass -> Unit
                     is IdentifierResolutionResult.Resolved -> {
+                        SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
                         val track = result.track.copy { this.sourceId = result.track.sourceId ?: source.id }
                         // Inherent source unavailability (set by the source itself) is
                         // enforced here so callers see a Blocked outcome directly.
@@ -84,6 +96,7 @@ class IdentifierResolutionService(
                         )
                     }
                     is IdentifierResolutionResult.Choices -> {
+                        SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
                         // Return raw entries; ServerPacketHandlers applies per-sender filter verdicts.
                         return complete(
                             input,
@@ -96,6 +109,9 @@ class IdentifierResolutionService(
                         )
                     }
                     is IdentifierResolutionResult.Blocked -> {
+                        if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
+                            SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                        }
                         return complete(
                             input,
                             submitter,

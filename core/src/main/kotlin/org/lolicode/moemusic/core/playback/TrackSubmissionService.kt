@@ -1,7 +1,9 @@
 package org.lolicode.moemusic.core.playback
 
+import kotlinx.coroutines.CancellationException
 import org.lolicode.moemusic.api.FilterBlockException
 import org.lolicode.moemusic.api.IdentifierResolvableMusicSource
+import org.lolicode.moemusic.api.SourceRateLimitException
 import org.lolicode.moemusic.api.service.FilterVerdict
 import org.lolicode.moemusic.api.service.ITrackSubmissionService
 import org.lolicode.moemusic.api.LocalizedText
@@ -28,8 +30,12 @@ import org.lolicode.moemusic.core.permission.PermissionNodes.CONTENT_FILTER_BYPA
 import org.lolicode.moemusic.core.permission.PermissionNodes.DURATION_POLICY_BYPASS
 import org.lolicode.moemusic.core.permission.PermissionNodes.SUBMIT_DUPLICATE
 import org.lolicode.moemusic.core.plugin.PluginManager
+import org.lolicode.moemusic.core.source.Singleflight
+import org.lolicode.moemusic.core.source.SourceOperationBucket
+import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import org.lolicode.moemusic.core.source.builtin.HttpMusicSource
 import org.slf4j.LoggerFactory
+import java.util.UUID
 
 /**
  * Shared submission pipeline: resolves authoritative metadata, stamps submitter, validates
@@ -53,6 +59,13 @@ class TrackSubmissionService(
 ) : ITrackSubmissionService {
 
     private val logger = LoggerFactory.getLogger(TrackSubmissionService::class.java)
+    private val trackInfoSingleflight = Singleflight<TrackInfoFlightKey, UserResult<TrackInfo?>>()
+
+    private data class TrackInfoFlightKey(
+        val sourceId: String,
+        val trackId: String,
+        val submitterId: UUID?,
+    )
 
     override suspend fun submitBySourceAndId(
         sourceId: String,
@@ -63,7 +76,7 @@ class TrackSubmissionService(
         val source = PluginManager.musicSourceSnapshot().firstOrNull { it.id == sourceId }
             ?: throw UserFacingException(LocalizedText.key("error.moemusic.source.not_found", sourceId))
 
-        val rawTrack = when (val result = source.getTrackInfo(trackId, submitter)) {
+        val rawTrack = when (val result = fetchTrackInfoGuarded(source, trackId, submitter)) {
             is UserResult.Success -> result.value
                 ?: throw UserFacingException(LocalizedText.key("error.moemusic.track.not_found", trackId))
             is UserResult.Error -> throw UserFacingException(result.message)
@@ -81,7 +94,7 @@ class TrackSubmissionService(
         val source = PluginManager.musicSourceSnapshot().firstOrNull { it.id == sourceId }
             ?: throw UserFacingException(LocalizedText.key("error.moemusic.source.not_found", sourceId))
 
-        val selection = when (val result = source.resolveSelection(selectionId, submitter)) {
+        val selection = when (val result = resolveSelectionGuarded(source, selectionId, submitter)) {
             is UserResult.Success -> result.value
                 ?: throw UserFacingException(LocalizedText.key("error.moemusic.selection.not_found"))
             is UserResult.Error -> throw UserFacingException(result.message)
@@ -132,10 +145,67 @@ class TrackSubmissionService(
         if (track.sourceId == null || track.id.isBlank()) return track
 
         val source = PluginManager.musicSourceSnapshot().firstOrNull { it.id == track.sourceId } ?: return track
-        return when (val result = source.getTrackInfo(track.id, submitter)) {
+        return when (val result = fetchTrackInfoGuarded(source, track.id, submitter)) {
             is UserResult.Success -> result.value?.let(track::mergePreservingRuntimeMetadata) ?: track
             is UserResult.Error -> throw UserFacingException(result.message)
         }
+    }
+
+    private suspend fun fetchTrackInfoGuarded(
+        source: MusicSource,
+        trackId: String,
+        submitter: MoeMusicUser?,
+    ): UserResult<TrackInfo?> {
+        if (SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)) {
+            throw SourceRateLimitException()
+        }
+        val key = TrackInfoFlightKey(source.id, trackId, submitter?.id)
+        val result = try {
+            trackInfoSingleflight.execute(key) {
+                source.getTrackInfo(trackId, submitter)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+            }
+            throw e
+        }
+        when (result) {
+            is UserResult.Success -> SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
+            is UserResult.Error -> if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
+                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+            }
+        }
+        return result
+    }
+
+    private suspend fun resolveSelectionGuarded(
+        source: MusicSource,
+        selectionId: String,
+        submitter: MoeMusicUser?,
+    ): UserResult<SelectionResolveResult?> {
+        if (SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)) {
+            throw SourceRateLimitException()
+        }
+        val result = try {
+            source.resolveSelection(selectionId, submitter)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+            }
+            throw e
+        }
+        when (result) {
+            is UserResult.Success -> SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
+            is UserResult.Error -> if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
+                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+            }
+        }
+        return result
     }
 
     /**

@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.parallel.ResourceLock
 import org.lolicode.moemusic.api.*
 import org.lolicode.moemusic.api.event.*
@@ -16,6 +17,8 @@ import org.lolicode.moemusic.core.config.ModConfigManager
 import org.lolicode.moemusic.core.config.MoeMusicConfig
 import org.lolicode.moemusic.core.event.EventBusImpl
 import org.lolicode.moemusic.core.playback.autoplay.AutoplayManager
+import org.lolicode.moemusic.core.source.SourceOperationBucket
+import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import org.lolicode.moemusic.core.transport.NetworkChannel
 import org.lolicode.moemusic.core.protocol.PacketId
 import org.lolicode.moemusic.core.protocol.PacketIds
@@ -29,6 +32,7 @@ import java.util.*
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
 // ---------------------------------------------------------------------------
@@ -585,6 +589,77 @@ class TrackQueueTest {
             PluginManager.musicSources -= source
         }
     }
+
+    @Test
+    fun `deferred autoplay manager waits until ensureInitialFetchTriggered`() {
+        val queue = TrackQueue()
+        val fetchCalls = AtomicInteger(0)
+        val latch = CountDownLatch(1)
+        val source = object : MusicSource {
+            override val id: String = "deferred-autoplay"
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+            override suspend fun getAutoplayTracks(): List<TrackInfo> {
+                fetchCalls.incrementAndGet()
+                return listOf(SAMPLE_TRACK.copy { id = "deferred-1"; sourceId = "deferred-autoplay" })
+            }
+        }
+        val manager = AutoplayManager(
+            config = AutoplayConfig(enabled = true, maxTracksPerSource = 10),
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+            deferInitialFetch = true,
+        )
+
+        manager.initialize(queue, listOf(source)) { latch.countDown() }
+        Thread.sleep(100)
+        assertEquals(0, fetchCalls.get(), "deferred autoplay should not fetch before audience arrives")
+
+        manager.ensureInitialFetchTriggered()
+        assertTrue(latch.await(2, TimeUnit.SECONDS))
+        assertEquals(1, fetchCalls.get())
+        assertEquals("deferred-1", queue.nextTrack()?.track?.id)
+    }
+
+    @Test
+    fun `autoplay manager skips sources whose playback circuit breaker is open`() {
+        SourceUpstreamGuard.resetForTests()
+        try {
+            val queue = TrackQueue()
+            val blockedCalls = AtomicInteger(0)
+            val healthyCalls = AtomicInteger(0)
+            val latch = CountDownLatch(1)
+
+            val blockedSource = object : MusicSource {
+                override val id: String = "blocked-autoplay"
+                override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+                override suspend fun getAutoplayTracks(): List<TrackInfo> {
+                    blockedCalls.incrementAndGet()
+                    return listOf(SAMPLE_TRACK.copy { id = "blocked-1"; sourceId = "blocked-autoplay" })
+                }
+            }
+            val healthySource = object : MusicSource {
+                override val id: String = "healthy-autoplay"
+                override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+                override suspend fun getAutoplayTracks(): List<TrackInfo> {
+                    healthyCalls.incrementAndGet()
+                    return listOf(SAMPLE_TRACK.copy { id = "healthy-1"; sourceId = "healthy-autoplay" })
+                }
+            }
+
+            SourceUpstreamGuard.recordRateLimit(blockedSource.id, SourceOperationBucket.PLAYBACK)
+            val manager = AutoplayManager(
+                config = AutoplayConfig(enabled = true, maxTracksPerSource = 10),
+                scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+            )
+            manager.initialize(queue, listOf(blockedSource, healthySource)) { latch.countDown() }
+
+            assertTrue(latch.await(2, TimeUnit.SECONDS))
+            assertEquals(0, blockedCalls.get())
+            assertEquals(1, healthyCalls.get())
+            assertEquals("healthy-1", queue.nextTrack()?.track?.id)
+        } finally {
+            SourceUpstreamGuard.resetForTests()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -594,9 +669,15 @@ class TrackQueueTest {
 @ResourceLock("PluginManager")
 class ServerPlaybackControllerTest {
 
+    @BeforeEach
+    fun resetGuardBefore() {
+        SourceUpstreamGuard.resetForTests()
+    }
+
     @AfterEach
     fun resetConfig() {
         ModConfigManager.save(MoeMusicConfig())
+        SourceUpstreamGuard.resetForTests()
     }
 
     @Test
@@ -1733,5 +1814,264 @@ class ServerPlaybackControllerTest {
         // Out-of-bounds offset
         val sliceOob = queue.userQueueSlice(offset = 50, limit = 6)
         assertTrue(sliceOob.isEmpty())
+    }
+
+    @Test
+    fun `buildPlaybackSnapshot respects expiresAtEpochMs and only refreshes near expiry`() {
+        val sourceId = "ttl-refresh-source"
+        val resolveCalls = AtomicInteger(0)
+        var fakeEpochMs = 1_700_000_000_000L
+        var fakeNanos = 1_000_000_000L
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                val n = resolveCalls.incrementAndGet()
+                return PlaybackResolution(
+                    PlaybackResource("https://cdn.example.com/${track.id}?sig=$n") {
+                        expiresAtEpochMs = fakeEpochMs + TimeUnit.HOURS.toMillis(2)
+                    }
+                )
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            ctrl.nanoClock = { fakeNanos }
+            ctrl.epochMillisClock = { fakeEpochMs }
+            ctrl.playbackRefreshCooldownNanos = 0L // Would force immediate refresh if TTL were ignored
+            val track = SAMPLE_TRACK.copy { id = "ttl-track"; this.sourceId = sourceId }
+            ctrl.play(
+                track,
+                PlaybackResource("https://cdn.example.com/ttl-track?sig=initial") {
+                    expiresAtEpochMs = fakeEpochMs + TimeUnit.HOURS.toMillis(1)
+                },
+            )
+
+            // Immediately after play and 50 minutes later (10m remaining): still outside 2m pre-expiry margin.
+            val freshSnapshot = assertNotNull(ctrl.buildPlaybackSnapshot())
+            assertEquals(0, resolveCalls.get(), "fresh explicit TTL should skip upstream refresh")
+            assertEquals("https://cdn.example.com/ttl-track?sig=initial", freshSnapshot.playback?.url)
+
+            fakeEpochMs += TimeUnit.MINUTES.toMillis(50)
+            fakeNanos += TimeUnit.MINUTES.toNanos(50)
+            val stillFreshSnapshot = assertNotNull(ctrl.buildPlaybackSnapshot())
+            assertEquals(0, resolveCalls.get(), "TTL with 10m remaining should still skip upstream refresh")
+            assertEquals("https://cdn.example.com/ttl-track?sig=initial", stillFreshSnapshot.playback?.url)
+
+            // Advance to 59 minutes (1m remaining, inside 2m pre-expiry margin): should refresh now.
+            fakeEpochMs += TimeUnit.MINUTES.toMillis(9)
+            fakeNanos += TimeUnit.MINUTES.toNanos(9)
+            val refreshedSnapshot = assertNotNull(ctrl.buildPlaybackSnapshot())
+            assertEquals(1, resolveCalls.get(), "near-expiry resource should trigger upstream refresh")
+            assertEquals("https://cdn.example.com/ttl-track?sig=1", refreshedSnapshot.playback?.url)
+        } finally {
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `buildPlaybackSnapshot skips refresh for neverExpires playback resources`() {
+        val sourceId = "never-expires-source"
+        val resolveCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                resolveCalls.incrementAndGet()
+                return PlaybackResolution(PlaybackResource("https://cdn.example.com/re-resolved.mp3"))
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            ctrl.playbackRefreshCooldownNanos = 0L
+            val track = SAMPLE_TRACK.copy { id = "direct-track"; this.sourceId = sourceId }
+            ctrl.play(
+                track,
+                PlaybackResource("https://cdn.example.com/static.mp3") {
+                    neverExpires = true
+                },
+            )
+
+            val snapshot = assertNotNull(ctrl.buildPlaybackSnapshot())
+            assertEquals(0, resolveCalls.get())
+            assertEquals("https://cdn.example.com/static.mp3", snapshot.playback?.url)
+        } finally {
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `buildPlaybackSnapshot skips upstream refresh while playback is paused`() {
+        val sourceId = "paused-no-refresh-source"
+        val resolveCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                val n = resolveCalls.incrementAndGet()
+                return PlaybackResolution(PlaybackResource("https://cdn.example.com/track.mp3?sig=$n"))
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            ctrl.playbackRefreshCooldownNanos = 0L
+            val track = SAMPLE_TRACK.copy { id = "paused-track"; this.sourceId = sourceId }
+            ctrl.play(track, PlaybackResource("https://cdn.example.com/track.mp3?sig=initial"))
+            ctrl.pause()
+
+            val snapshot = assertNotNull(ctrl.buildPlaybackSnapshot())
+            assertEquals(0, resolveCalls.get(), "paused snapshot must not trigger upstream refresh")
+            assertEquals("https://cdn.example.com/track.mp3?sig=initial", snapshot.playback?.url)
+        } finally {
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `cross-track TTL cache reuses unexpired playback resolution on replay`() = runBlocking {
+        val sourceId = "ttl-cache-source"
+        val resolveCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                val n = resolveCalls.incrementAndGet()
+                return PlaybackResolution(
+                    PlaybackResource("https://cdn.example.com/${track.id}?sig=$n") {
+                        expiresAtEpochMs = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1)
+                    }
+                )
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            val track = SAMPLE_TRACK.copy { id = "cached-track"; this.sourceId = sourceId }
+
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals("https://cdn.example.com/cached-track?sig=1", ctrl.currentContext?.playback?.url)
+            assertEquals(1, resolveCalls.get())
+
+            // Replay the same track -> should reuse cached unexpired resolution without calling resolve() again.
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals("https://cdn.example.com/cached-track?sig=1", ctrl.currentContext?.playback?.url)
+            assertEquals(1, resolveCalls.get())
+        } finally {
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `resolveTrackForPlayback skips getTrackInfo when source disables deferred metadata refresh`() = runBlocking {
+        val sourceId = "no-deferred-meta-source"
+        val getTrackInfoCalls = AtomicInteger(0)
+        val resolveCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+
+            override suspend fun getTrackInfo(trackId: String, submitter: MoeMusicUser?): UserResult<TrackInfo?> {
+                getTrackInfoCalls.incrementAndGet()
+                return UserResult.Success(
+                    SAMPLE_TRACK.copy { this.id = trackId; this.sourceId = sourceId; durationMs = 123_000L }
+                )
+            }
+
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                resolveCalls.incrementAndGet()
+                return PlaybackResolution(PlaybackResource("https://cdn.example.com/${track.id}.m4s"))
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            val knownDuration = SAMPLE_TRACK.copy { id = "known-dur"; this.sourceId = sourceId; durationMs = 180_000L }
+            ctrl.submitTrack(knownDuration, null, TrackAddMode.PLAY_NOW)
+            assertEquals(0, getTrackInfoCalls.get(), "should not call getTrackInfo when durationMs > 0 and deferred metadata refresh is false")
+            assertEquals(1, resolveCalls.get())
+
+            val unknownDuration = SAMPLE_TRACK.copy { id = "unknown-dur"; this.sourceId = sourceId; durationMs = 0L }
+            ctrl.submitTrack(unknownDuration, null, TrackAddMode.PLAY_NOW)
+            assertEquals(1, getTrackInfoCalls.get(), "should still fetch metadata when durationMs <= 0")
+            assertEquals(123_000L, ctrl.currentContext?.track?.durationMs)
+        } finally {
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `startNextPlayableTrack aborts immediately on rate limit and preserves remaining user queue`() {
+        val sourceId = "rate-limit-queue-source"
+        val resolveCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                resolveCalls.incrementAndGet()
+                throw SourceRateLimitException()
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val queue = TrackQueue()
+            repeat(5) { idx ->
+                queue.enqueueUser(SAMPLE_TRACK.copy { id = "rl-$idx"; this.sourceId = sourceId })
+            }
+            val (ctrl, _) = freshController(queue)
+
+            ctrl.startNextIfStopped()
+            assertTrue(awaitCondition(timeoutMs = 1_500) { resolveCalls.get() >= 1 })
+            Thread.sleep(150)
+
+            assertEquals(1, resolveCalls.get(), "rate-limited source must abort immediately instead of burning through the queue")
+            assertEquals(4, queue.userQueueSize(), "remaining user queue tracks should be preserved when aborted due to rate limit")
+            assertTrue(SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK))
+        } finally {
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `startNextPlayableTrack falls back to healthy source when primary source is rate limited`() {
+        val limitedId = "limited-multi-source"
+        val healthyId = "healthy-multi-source"
+        val limitedCalls = AtomicInteger(0)
+        val healthyCalls = AtomicInteger(0)
+
+        val limitedSource = object : MusicSource {
+            override val id: String = limitedId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                limitedCalls.incrementAndGet()
+                throw SourceRateLimitException()
+            }
+        }
+        val healthySource = object : MusicSource {
+            override val id: String = healthyId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                healthyCalls.incrementAndGet()
+                return PlaybackResolution(PlaybackResource("https://cdn.example.com/${track.id}.mp3"))
+            }
+        }
+        PluginManager.musicSources += limitedSource
+        PluginManager.musicSources += healthySource
+        try {
+            val queue = TrackQueue()
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "bad-1"; sourceId = limitedId })
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "good-1"; sourceId = healthyId })
+            val (ctrl, _) = freshController(queue)
+
+            ctrl.startNextIfStopped()
+            assertTrue(awaitCondition(timeoutMs = 1_500) { ctrl.currentContext?.track?.id == "good-1" })
+            assertEquals(1, limitedCalls.get())
+            assertEquals(1, healthyCalls.get())
+            assertTrue(SourceUpstreamGuard.isOpen(limitedId, SourceOperationBucket.PLAYBACK))
+            assertFalse(SourceUpstreamGuard.isOpen(healthyId, SourceOperationBucket.PLAYBACK))
+        } finally {
+            PluginManager.musicSources -= limitedSource
+            PluginManager.musicSources -= healthySource
+        }
     }
 }

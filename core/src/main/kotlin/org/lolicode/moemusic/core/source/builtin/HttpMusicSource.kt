@@ -20,6 +20,7 @@ object HttpMusicSource : IdentifierResolvableMusicSource {
     override val id: String = "http"
     override val displayName: LocalizedText = LocalizedText.key("source.moemusic.http")
     override val isFallbackResolver: Boolean = true
+    override val supportsDeferredMetadataRefresh: Boolean = false
 
     override suspend fun resolveIdentifier(identifier: String, submitter: MoeMusicUser?): IdentifierResolutionResult {
         // Per-source permission should be checked in the source itself, not in the command or packet handler. The general PLAY, SEARCH, etc. nodes still apply there.
@@ -60,6 +61,10 @@ object HttpMusicSource : IdentifierResolvableMusicSource {
         require(url.startsWith("http://") || url.startsWith("https://")) {
             "HttpMusicSource only supports http:// and https:// URLs, got: $url"
         }
-        return PlaybackResolution(PlaybackResource(url))
+        return PlaybackResolution(
+            PlaybackResource(url) {
+                neverExpires = true
+            }
+        )
     }
 }

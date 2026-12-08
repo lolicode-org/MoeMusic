@@ -1272,18 +1272,21 @@ class ClientPlaybackRuntime(
                     serverStartMonotonic = serverNow - posMs * 1_000_000L,
                     serverResumeMonotonic = serverNow,
                 )
+                // Do not pre-open an upstream HTTP audio stream while paused; resume sends a fresh
+                // PLAYING StateUpdate that opens the stream at the current position.
+                cancelLocalPlaybackRetry()
+                lastLocalPlaybackBlockedMessage = null
+                lastLocalPlaybackFailureMessage = null
+                platform.audio.stop()
                 currentContext = newContext
-                startPlatformPlayback(newContext, posMs, pauseAfterStart = true, preserveFailureState = false)
-                if (LocalPlaybackIdentity.of(locallyAllowedTrack, playback).matches(currentContext ?: return)) {
-                    CoreEvents.bus.fire(
-                        OnClientPlaybackStarted(
-                            track = locallyAllowedTrack,
-                            playback = playback,
-                            positionMs = posMs,
-                            startCause = if (fromSyncState) PlaybackStartCause.CATCH_UP else PlaybackStartCause.NEW_TRACK,
-                        )
+                CoreEvents.bus.fire(
+                    OnClientPlaybackStarted(
+                        track = locallyAllowedTrack,
+                        playback = playback,
+                        positionMs = posMs,
+                        startCause = if (fromSyncState) PlaybackStartCause.CATCH_UP else PlaybackStartCause.NEW_TRACK,
                     )
-                }
+                )
             }
 
             PlaybackStateProto.STOPPED -> {

@@ -30,6 +30,7 @@ import org.lolicode.moemusic.core.plugin.PluginManager.PluginConfigReloadReport
 import org.lolicode.moemusic.core.ratelimit.RateLimitServiceImpl
 import org.lolicode.moemusic.core.ratelimit.RequestRateLimiter
 import org.lolicode.moemusic.core.session.UserSessionRegistry
+import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import org.lolicode.moemusic.core.source.builtin.HttpMusicSource
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
@@ -242,7 +243,14 @@ object ServerRuntimeCoordinator {
         trackSubmissionService = TrackSubmissionService(playbackController)
         requestRateLimiter = RequestRateLimiter()
         rateLimitService = RateLimitServiceImpl(requestRateLimiter)
-        playbackAudienceLeaseCoordinator = PlaybackAudienceLeaseCoordinator(playbackController)
+        playbackAudienceLeaseCoordinator = PlaybackAudienceLeaseCoordinator(
+            playbackController = playbackController,
+            onFirstAudience = {
+                if (::autoplayManager.isInitialized) {
+                    autoplayManager.ensureInitialFetchTriggered()
+                }
+            },
+        )
         val pluginServices = pluginServicesFactory(playbackController, trackSubmissionService, requestRateLimiter)
         permissionService = pluginServices.permissionService
         userActionService = pluginServices.userActionService
@@ -275,8 +283,15 @@ object ServerRuntimeCoordinator {
         if (::autoplayManager.isInitialized) {
             autoplayManager.close()
         }
-        autoplayManager = AutoplayManager(config, serverScope)
-        autoplayManager.initialize(queue, PluginManager.musicSources) {
+        autoplayManager = AutoplayManager(
+            config = config,
+            scope = serverScope,
+            deferInitialFetch = !playbackAudienceLeaseCoordinator.hasAudience(),
+        )
+        autoplayManager.initialize(
+            queue = queue,
+            sources = PluginManager.musicSources,
+        ) {
             if (playbackAudienceLeaseCoordinator.hasAudience()) {
                 playbackController.startNextIfStopped()
             }
@@ -316,6 +331,10 @@ object ServerRuntimeCoordinator {
         if (::autoplayManager.isInitialized) {
             autoplayManager.close()
         }
+        if (::playbackController.isInitialized) {
+            playbackController.clearPlaybackCache()
+        }
+        SourceUpstreamGuard.clear()
         autoplayConfig = null
         runtimeAdapter = NoopAdapter
         PluginManager.reset()

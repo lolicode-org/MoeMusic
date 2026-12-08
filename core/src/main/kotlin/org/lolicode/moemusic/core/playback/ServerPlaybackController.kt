@@ -1,6 +1,8 @@
 package org.lolicode.moemusic.core.playback
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.lolicode.moemusic.api.AlreadyQueuedException
 import org.lolicode.moemusic.api.service.IPlaybackController
 import org.lolicode.moemusic.api.LocalizedText
@@ -24,6 +26,9 @@ import org.lolicode.moemusic.core.media.MediaUrlAccessPolicy
 import org.lolicode.moemusic.core.media.MediaPolicyProfiles
 import org.lolicode.moemusic.core.media.MediaUrlPolicy
 import org.lolicode.moemusic.core.media.MediaUrlPolicyResult
+import org.lolicode.moemusic.core.source.Singleflight
+import org.lolicode.moemusic.core.source.SourceOperationBucket
+import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import org.slf4j.LoggerFactory
 import java.util.*
 import kotlin.time.Duration.Companion.milliseconds
@@ -91,10 +96,24 @@ class ServerPlaybackController(
     @Volatile
     private var currentPlaybackRefreshNotBeforeNanos: Long = 0L
 
+    @Volatile
+    private var consecutiveRefreshFailures: Int = 0
+
     internal var playbackRefreshCooldownNanos: Long = DEFAULT_PLAYBACK_REFRESH_COOLDOWN_MS * 1_000_000L
     internal var playbackRefreshFailureBackoffNanos: Long = DEFAULT_PLAYBACK_REFRESH_FAILURE_BACKOFF_MS * 1_000_000L
+    internal var playbackRefreshPreExpiryMarginMs: Long = DEFAULT_PRE_EXPIRY_MARGIN_MS
+    internal var epochMillisClock: () -> Long = System::currentTimeMillis
+    internal var nanoClock: () -> Long = System::nanoTime
 
-    private val playbackRefreshLock = Any()
+    private val playbackRefreshMutex = Mutex()
+    private val resolveSingleflight = Singleflight<PlaybackCacheKey, UserResult<PlaybackResolution>>()
+    private val playbackCacheLock = Any()
+    private val playbackResolutionCache =
+        object : LinkedHashMap<PlaybackCacheKey, CachedPlaybackResolution>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<PlaybackCacheKey, CachedPlaybackResolution>?,
+            ): Boolean = size > MAX_PLAYBACK_CACHE_ENTRIES
+        }
 
     @Volatile
     private var advancingGeneration: Long? = null
@@ -431,7 +450,7 @@ class ServerPlaybackController(
             serverStartMonotonic = serverStartMonotonic,
             serverResumeMonotonic = serverStartMonotonic,
         )
-        markCurrentPlaybackFresh()
+        markCurrentPlaybackFresh(playback)
         eventBus.fire(
             OnPlaybackStarted(
                 track = finalTrack,
@@ -702,11 +721,58 @@ class ServerPlaybackController(
     }
 
     /**
+     * Returns true when the current playback context is eligible for an upstream URL refresh now.
+     *
+     * Packet handlers use this to keep the common fresh-cache path synchronous while offloading
+     * actual network refreshes to a background coroutine.
+     */
+    fun needsPlaybackRefreshNow(allowWhenPaused: Boolean = false): Boolean {
+        val ctx = currentContext ?: return false
+        if (ctx.state is PlaybackState.Stopped) return false
+        if (!allowWhenPaused && ctx.state is PlaybackState.Paused) return false
+        if (!canRefreshCurrentPlayback(ctx)) return false
+        val sourceId = ctx.track.sourceId ?: return false
+        if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) return false
+        return nanoClock() >= currentPlaybackRefreshNotBeforeNanos
+    }
+
+    /**
      * Build a [PlaybackSnapshot] for a newly active or late-joining client, reflecting the current playback position.
      * Returns null if nothing is playing.
+     *
+     * Paused tracks intentionally skip upstream refresh; clients do not pre-open streams while
+     * paused and [resume] refreshes if needed before broadcasting `PLAYING`.
      */
-    fun buildPlaybackSnapshot(): PlaybackSnapshot? =
-        refreshCurrentPlaybackIfDue("playback_snapshot")?.toPlaybackSnapshot()
+    fun buildPlaybackSnapshot(): PlaybackSnapshot? {
+        val ctx = currentContext ?: return null
+        val effective = if (ctx.state is PlaybackState.Paused) {
+            ctx
+        } else {
+            refreshCurrentPlaybackIfDue("playback_snapshot") ?: return null
+        }
+        return effective.toPlaybackSnapshot()
+    }
+
+    /**
+     * Suspending counterpart to [buildPlaybackSnapshot] that refreshes an expiring playback URL
+     * without blocking the calling thread.
+     */
+    suspend fun buildPlaybackSnapshotAsync(): PlaybackSnapshot? {
+        val ctx = currentContext ?: return null
+        val effective = if (ctx.state is PlaybackState.Paused) {
+            ctx
+        } else {
+            refreshCurrentPlaybackIfDueSuspend("playback_snapshot") ?: return null
+        }
+        return effective.toPlaybackSnapshot()
+    }
+
+    fun clearPlaybackCache() {
+        synchronized(playbackCacheLock) {
+            playbackResolutionCache.clear()
+        }
+        resolveSingleflight.clear()
+    }
 
     // -------------------------------------------------------------------------
     // Internal helpers
@@ -723,6 +789,7 @@ class ServerPlaybackController(
     private suspend fun resolveTrackForPlayback(
         track: TrackInfo,
         refreshMetadata: Boolean = true,
+        allowPlaybackCache: Boolean = true,
     ): UserResult<ResolvedPlayback> {
         if (!track.isAvailable) {
             logger.info(
@@ -750,17 +817,60 @@ class ServerPlaybackController(
             return UserResult.Error(LocalizedText.key("error.moemusic.internal"))
         }
 
-        val resolution = try {
-            source.resolve(track)
-        } catch (e: Exception) {
-            logger.error(
-                "Failed to resolve playback resource for '{}' (source='{}'): {}",
-                track.title,
-                sourceId,
-                e.message,
-                e
-            )
-            return UserResult.Error(UserFacingErrors.classify(e))
+        val cacheKey = track.id.takeIf(String::isNotBlank)?.let { PlaybackCacheKey(sourceId, it) }
+        val cachedResolution = if (allowPlaybackCache && cacheKey != null) {
+            lookupCachedPlaybackResolution(cacheKey)
+        } else {
+            null
+        }
+
+        val resolution = if (cachedResolution != null) {
+            logger.debug("Reusing cached playback resource for '{}' (source='{}').", track.title, sourceId)
+            cachedResolution
+        } else {
+            if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
+                logger.debug(
+                    "Skipping upstream resolve for '{}' (source='{}') while playback circuit breaker is open.",
+                    track.title,
+                    sourceId,
+                )
+                return UserResult.Error(SourceUpstreamGuard.rateLimitMessage())
+            }
+
+            val resolveAction: suspend () -> UserResult<PlaybackResolution> = {
+                try {
+                    val resolved = source.resolve(track)
+                    SourceUpstreamGuard.recordSuccess(sourceId, SourceOperationBucket.PLAYBACK)
+                    if (cacheKey != null) {
+                        cachePlaybackResolutionIfEligible(cacheKey, resolved)
+                    }
+                    UserResult.Success(resolved)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                        SourceUpstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
+                    }
+                    logger.error(
+                        "Failed to resolve playback resource for '{}' (source='{}'): {}",
+                        track.title,
+                        sourceId,
+                        e.message,
+                        e
+                    )
+                    UserResult.Error(UserFacingErrors.classify(e))
+                }
+            }
+
+            val resolveResult = if (cacheKey != null) {
+                resolveSingleflight.execute(cacheKey, resolveAction)
+            } else {
+                resolveAction()
+            }
+            when (resolveResult) {
+                is UserResult.Success -> resolveResult.value
+                is UserResult.Error -> return resolveResult
+            }
         }
 
         val resolvedPlayback = resolution.playback
@@ -774,21 +884,54 @@ class ServerPlaybackController(
         }
 
         val resolvedTrack = resolution.trackPatch?.let { patch -> track.applyResolvedTrackPatch(patch) } ?: track
-        val metadataTrack = if (refreshMetadata && !resolvedTrack.lyricsFetched && resolvedTrack.id.isNotBlank()) {
-            when (val metadata = source.getTrackInfo(resolvedTrack.id)) {
-                is UserResult.Success ->
-                    metadata.value?.let { refreshed -> resolvedTrack.mergePreservingResolveMetadata(refreshed) } ?: resolvedTrack.copy {
-                        lyricsFetched = true
-                    }
+        val needsDeferredMetadata = refreshMetadata &&
+            resolvedTrack.id.isNotBlank() &&
+            (resolvedTrack.durationMs <= 0L || (source.supportsDeferredMetadataRefresh && !resolvedTrack.lyricsFetched))
 
-                is UserResult.Error -> {
+        val metadataTrack = if (needsDeferredMetadata) {
+            if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
+                logger.debug(
+                    "Skipping deferred metadata refresh for '{}' (source='{}') while playback circuit breaker is open.",
+                    track.title,
+                    sourceId,
+                )
+                resolvedTrack
+            } else {
+                val metadata = try {
+                    source.getTrackInfo(resolvedTrack.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                        SourceUpstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
+                    }
                     logger.warn(
-                        "Ignoring metadata refresh failure for '{}' (source='{}'): {}",
+                        "Ignoring metadata refresh exception for '{}' (source='{}'): {}",
                         track.title,
                         sourceId,
-                        metadata.message.debugString(),
+                        e.message,
                     )
-                    resolvedTrack.copy { lyricsFetched = true }
+                    UserResult.Error(UserFacingErrors.classify(e))
+                }
+                when (metadata) {
+                    is UserResult.Success -> {
+                        SourceUpstreamGuard.recordSuccess(sourceId, SourceOperationBucket.PLAYBACK)
+                        metadata.value?.let { refreshed -> resolvedTrack.mergePreservingResolveMetadata(refreshed) }
+                            ?: resolvedTrack.copy { lyricsFetched = true }
+                    }
+
+                    is UserResult.Error -> {
+                        if (SourceUpstreamGuard.isRateLimitMessage(metadata.message)) {
+                            SourceUpstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
+                        }
+                        logger.warn(
+                            "Ignoring metadata refresh failure for '{}' (source='{}'): {}",
+                            track.title,
+                            sourceId,
+                            metadata.message.debugString(),
+                        )
+                        resolvedTrack.copy { lyricsFetched = true }
+                    }
                 }
             }
         } else {
@@ -847,6 +990,7 @@ class ServerPlaybackController(
         requireAutoStartPermission: Boolean,
     ) {
         val startingFromStopped = currentContext == null
+        var encounteredRateLimit = false
         repeat(MAX_START_ATTEMPTS) {
             if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) return
 
@@ -855,11 +999,33 @@ class ServerPlaybackController(
                 if (stopWhenExhausted) stop(manual = false)
                 return
             }
+
+            val nextSourceId = next.track.sourceId
+            if (encounteredRateLimit &&
+                nextSourceId != null &&
+                SourceUpstreamGuard.isOpen(nextSourceId, SourceOperationBucket.PLAYBACK)
+            ) {
+                inFlightNextTrack = null
+                if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) {
+                    // Preserve remaining user-queued tracks for the rate-limited source instead of
+                    // draining the whole queue when no healthy alternative is available.
+                    requeueIfUserTrack(next)
+                    if (stopWhenExhausted) stop(manual = false)
+                    return
+                }
+                if (!hasAnyAvailableRegisteredSource()) {
+                    if (stopWhenExhausted) stop(manual = false)
+                    return
+                }
+                return@repeat
+            }
+
             val resolvedTrack = try {
                 when (val result = resolveTrackForPlayback(next.track)) {
                     is UserResult.Success -> result.value
                     is UserResult.Error -> {
                         inFlightNextTrack = null
+                        val isRateLimited = SourceUpstreamGuard.isRateLimitMessage(result.message)
                         logger.warn(
                             "Skipping unplayable track '{}' while selecting the next track: {}",
                             next.track.title,
@@ -871,6 +1037,15 @@ class ServerPlaybackController(
                             reason = result.message,
                         )
                         notifyUserQueueTrackSkipped(next, result.message)
+                        if (isRateLimited) {
+                            encounteredRateLimit = true
+                            // Stop immediately if no other non-cooled-down source can satisfy the next track,
+                            // avoiding a 16-track burst against a rate-limited upstream.
+                            if (!hasAnyPlayableCandidateOutsideCooldown()) {
+                                if (stopWhenExhausted) stop(manual = false)
+                                return
+                            }
+                        }
                         return@repeat
                     }
                 }
@@ -1032,26 +1207,41 @@ class ServerPlaybackController(
 
     private fun refreshCurrentPlaybackIfDue(reason: String): TrackContext? {
         val ctx = currentContext ?: return null
-        if (!canRefreshCurrentPlayback(ctx.track)) return ctx
-        if (System.nanoTime() < currentPlaybackRefreshNotBeforeNanos) return ctx
+        if (!canRefreshCurrentPlayback(ctx)) return ctx
+        if (nanoClock() < currentPlaybackRefreshNotBeforeNanos) return ctx
+        val sourceId = ctx.track.sourceId ?: return ctx
+        if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) return ctx
+        return runBlocking { refreshCurrentPlaybackIfDueSuspend(reason) }
+    }
 
-        synchronized(playbackRefreshLock) {
-            val latest = currentContext ?: return null
-            if (!canRefreshCurrentPlayback(latest.track)) return latest
+    private suspend fun refreshCurrentPlaybackIfDueSuspend(reason: String): TrackContext? {
+        val ctx = currentContext ?: return null
+        if (!canRefreshCurrentPlayback(ctx)) return ctx
+        if (nanoClock() < currentPlaybackRefreshNotBeforeNanos) return ctx
+        val initialSourceId = ctx.track.sourceId ?: return ctx
+        if (SourceUpstreamGuard.isOpen(initialSourceId, SourceOperationBucket.PLAYBACK)) return ctx
 
-            val now = System.nanoTime()
-            if (now < currentPlaybackRefreshNotBeforeNanos) return latest
+        return playbackRefreshMutex.withLock {
+            val latest = currentContext ?: return@withLock null
+            if (!canRefreshCurrentPlayback(latest)) return@withLock latest
+
+            val now = nanoClock()
+            if (now < currentPlaybackRefreshNotBeforeNanos) return@withLock latest
+            val sourceId = latest.track.sourceId ?: return@withLock latest
+            if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) return@withLock latest
 
             val trackSessionId = currentTrackSessionId
-            val refreshed = runBlocking {
-                resolveTrackForPlayback(latest.track, refreshMetadata = false)
-            }
-            val current = currentContext ?: return null
+            val refreshed = resolveTrackForPlayback(
+                track = latest.track,
+                refreshMetadata = false,
+                allowPlaybackCache = false,
+            )
+            val current = currentContext ?: return@withLock null
             if (currentTrackSessionId != trackSessionId) {
-                return current
+                return@withLock current
             }
 
-            return when (refreshed) {
+            when (refreshed) {
                 is UserResult.Success -> {
                     val refreshedTrack = sanitizeTrackForClient(refreshed.value.track)
                     val playback = refreshed.value.playback
@@ -1059,13 +1249,13 @@ class ServerPlaybackController(
                         MediaUrlPolicyResult.Allow -> {
                             val updated = current.copy(track = refreshedTrack, playback = playback)
                             currentContext = updated
-                            markCurrentPlaybackFresh()
+                            markCurrentPlaybackFresh(playback)
                             logger.debug("Refreshed playback resource for '{}' due to {}.", current.track.title, reason)
                             updated
                         }
 
                         is MediaUrlPolicyResult.Reject -> {
-                            markCurrentPlaybackRefreshFailed()
+                            markCurrentPlaybackRefreshFailed(rateLimited = false, sourceId = sourceId)
                             logger.warn(
                                 "Keeping existing playback for '{}' because refreshed resource was blocked by server media policy: {}",
                                 current.track.title,
@@ -1077,7 +1267,10 @@ class ServerPlaybackController(
                 }
 
                 is UserResult.Error -> {
-                    markCurrentPlaybackRefreshFailed()
+                    markCurrentPlaybackRefreshFailed(
+                        rateLimited = SourceUpstreamGuard.isRateLimitMessage(refreshed.message),
+                        sourceId = sourceId,
+                    )
                     logger.debug(
                         "Keeping existing playback for '{}' after {} refresh failed: {}",
                         current.track.title,
@@ -1090,19 +1283,98 @@ class ServerPlaybackController(
         }
     }
 
-    private fun canRefreshCurrentPlayback(track: TrackInfo): Boolean =
-        track.sourceId != null && track.id.isNotBlank()
-
-    private fun markCurrentPlaybackFresh(now: Long = System.nanoTime()) {
-        currentPlaybackRefreshNotBeforeNanos = now + playbackRefreshCooldownNanos
+    private fun hasAnyPlayableCandidateOutsideCooldown(): Boolean {
+        val queued = queue.userQueueSnapshot()
+        if (queued.isNotEmpty()) {
+            return queued.any { track ->
+                val sid = track.sourceId
+                sid != null && !SourceUpstreamGuard.isOpen(sid, SourceOperationBucket.PLAYBACK)
+            }
+        }
+        return queue.autoplaySupplier != null && hasAnyAvailableRegisteredSource()
     }
 
-    private fun markCurrentPlaybackRefreshFailed(now: Long = System.nanoTime()) {
-        currentPlaybackRefreshNotBeforeNanos = now + playbackRefreshFailureBackoffNanos
+    private fun hasAnyAvailableRegisteredSource(): Boolean =
+        PluginManager.musicSourceSnapshot().any { source ->
+            !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
+        }
+
+    private fun lookupCachedPlaybackResolution(key: PlaybackCacheKey): PlaybackResolution? {
+        val nowEpochMs = epochMillisClock()
+        synchronized(playbackCacheLock) {
+            val cached = playbackResolutionCache[key] ?: return null
+            if (nowEpochMs < cached.refreshAtEpochMs) {
+                return cached.resolution
+            }
+            playbackResolutionCache.remove(key)
+            return null
+        }
+    }
+
+    private fun cachePlaybackResolutionIfEligible(key: PlaybackCacheKey, resolution: PlaybackResolution) {
+        val expiresAtEpochMs = resolution.playback.expiresAtEpochMs ?: return
+        val nowEpochMs = epochMillisClock()
+        val remainingMs = expiresAtEpochMs - nowEpochMs
+        if (remainingMs <= 0L) return
+        val marginMs = computePreExpiryMarginMs(remainingMs)
+        val refreshAtEpochMs = expiresAtEpochMs - marginMs
+        if (refreshAtEpochMs <= nowEpochMs) return
+        synchronized(playbackCacheLock) {
+            playbackResolutionCache[key] = CachedPlaybackResolution(
+                resolution = resolution,
+                refreshAtEpochMs = refreshAtEpochMs,
+            )
+        }
+    }
+
+    private fun computePreExpiryMarginMs(remainingMs: Long): Long {
+        if (remainingMs <= 0L) return 0L
+        val configuredMargin = playbackRefreshPreExpiryMarginMs.coerceAtLeast(0L)
+        return minOf(configuredMargin, remainingMs / 4L)
+    }
+
+    private fun canRefreshCurrentPlayback(ctx: TrackContext): Boolean =
+        !ctx.playback.neverExpires && ctx.track.sourceId != null && ctx.track.id.isNotBlank()
+
+    private fun markCurrentPlaybackFresh(
+        playback: PlaybackResource,
+        nowNanos: Long = nanoClock(),
+        nowEpochMs: Long = epochMillisClock(),
+    ) {
+        consecutiveRefreshFailures = 0
+        currentPlaybackRefreshNotBeforeNanos = when {
+            playback.neverExpires -> Long.MAX_VALUE
+            playback.expiresAtEpochMs != null -> {
+                val remainingMs = (playback.expiresAtEpochMs!! - nowEpochMs).coerceAtLeast(0L)
+                val freshForMs = (remainingMs - computePreExpiryMarginMs(remainingMs)).coerceAtLeast(0L)
+                nowNanos + freshForMs * 1_000_000L
+            }
+            else -> nowNanos + playbackRefreshCooldownNanos
+        }
+    }
+
+    private fun markCurrentPlaybackRefreshFailed(
+        rateLimited: Boolean,
+        sourceId: String?,
+        nowNanos: Long = nanoClock(),
+    ) {
+        consecutiveRefreshFailures = (consecutiveRefreshFailures + 1).coerceAtMost(10)
+        val backoffNanos = if (rateLimited && sourceId != null) {
+            val breakerNanos = SourceUpstreamGuard.remainingCooldownMs(sourceId, SourceOperationBucket.PLAYBACK, nowNanos) * 1_000_000L
+            maxOf(breakerNanos, playbackRefreshFailureBackoffNanos)
+        } else {
+            val shift = (consecutiveRefreshFailures - 1).coerceIn(0, 4)
+            val base = playbackRefreshFailureBackoffNanos.coerceAtLeast(0L)
+            val max = maxOf(base, DEFAULT_PLAYBACK_REFRESH_MAX_FAILURE_BACKOFF_MS * 1_000_000L)
+            val scaled = if (base > Long.MAX_VALUE / (1L shl shift)) Long.MAX_VALUE else base * (1L shl shift)
+            scaled.coerceAtMost(max)
+        }
+        currentPlaybackRefreshNotBeforeNanos = nowNanos + backoffNanos
     }
 
     private fun clearCurrentPlaybackRefreshState() {
         currentPlaybackRefreshNotBeforeNanos = 0L
+        consecutiveRefreshFailures = 0
     }
 
     private fun normalizePosition(positionMs: Long, durationMs: Long): Long {
@@ -1188,6 +1460,16 @@ class ServerPlaybackController(
         ) : PlayInternalResult
     }
 
+    private data class PlaybackCacheKey(
+        val sourceId: String,
+        val trackId: String,
+    )
+
+    private data class CachedPlaybackResolution(
+        val resolution: PlaybackResolution,
+        val refreshAtEpochMs: Long,
+    )
+
     private data class ResolvedPlayback(
         val track: TrackInfo,
         val playback: PlaybackResource,
@@ -1197,8 +1479,11 @@ class ServerPlaybackController(
         /** Buffer time in nanoseconds before playback starts. Gives clients time to pre-buffer. */
         const val BUFFER_NS = 2_000_000_000L // 2 seconds
         const val MAX_START_ATTEMPTS = 16
-        const val DEFAULT_PLAYBACK_REFRESH_COOLDOWN_MS = 60_000L
-        const val DEFAULT_PLAYBACK_REFRESH_FAILURE_BACKOFF_MS = 15_000L
+        const val MAX_PLAYBACK_CACHE_ENTRIES = 256
+        const val DEFAULT_PLAYBACK_REFRESH_COOLDOWN_MS = 600_000L
+        const val DEFAULT_PLAYBACK_REFRESH_FAILURE_BACKOFF_MS = 30_000L
+        const val DEFAULT_PLAYBACK_REFRESH_MAX_FAILURE_BACKOFF_MS = 300_000L
+        const val DEFAULT_PRE_EXPIRY_MARGIN_MS = 120_000L
     }
 }
 
