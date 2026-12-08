@@ -134,6 +134,12 @@ internal object SourceUpstreamGuard {
         }
     }
 
+    fun clearSource(sourceId: String) {
+        for (bucket in SourceOperationBucket.entries) {
+            breakers.remove(BreakerKey(sourceId, bucket))
+        }
+    }
+
     fun clear() {
         breakers.clear()
     }

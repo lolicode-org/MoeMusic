@@ -19,6 +19,7 @@ import org.lolicode.moemusic.core.event.EventBusImpl
 import org.lolicode.moemusic.core.playback.autoplay.AutoplayManager
 import org.lolicode.moemusic.core.source.SourceOperationBucket
 import org.lolicode.moemusic.core.source.SourceUpstreamGuard
+import org.lolicode.moemusic.core.source.builtin.HttpMusicSource
 import org.lolicode.moemusic.core.transport.NetworkChannel
 import org.lolicode.moemusic.core.protocol.PacketId
 import org.lolicode.moemusic.core.protocol.PacketIds
@@ -2179,6 +2180,121 @@ class ServerPlaybackControllerTest {
             assertEquals("https://cdn.example.com/allowed-2.mp3", ctrl.currentContext?.playback?.url)
             assertFalse(ctrl.needsPlaybackRefreshNow(), "huge expiresAtEpochMs must not overflow to an immediate refresh")
         } finally {
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `autoplay ignores non-autoplay sources when all autoplay sources are rate limited`() {
+        val autoplayCalls = AtomicInteger(0)
+        val nonAutoplayCalls = AtomicInteger(0)
+        val resolveCalls = AtomicInteger(0)
+        val autoplaySource = object : MusicSource {
+            override val id: String = "autoplay-only-source"
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override val supportsAutoplay: Boolean = true
+            override suspend fun getAutoplayTracks(): List<TrackInfo> {
+                autoplayCalls.incrementAndGet()
+                return listOf(
+                    SAMPLE_TRACK.copy { id = "ap-1"; sourceId = id },
+                    SAMPLE_TRACK.copy { id = "ap-2"; sourceId = id },
+                    SAMPLE_TRACK.copy { id = "ap-3"; sourceId = id },
+                ).map { it.copy { sourceId = "autoplay-only-source" } }
+            }
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                resolveCalls.incrementAndGet()
+                throw SourceRateLimitException()
+            }
+        }
+        val nonAutoplaySource = object : MusicSource {
+            override val id: String = "non-autoplay-source"
+            override val supportsAutoplay: Boolean = false
+            override suspend fun getAutoplayTracks(): List<TrackInfo> {
+                nonAutoplayCalls.incrementAndGet()
+                return emptyList()
+            }
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution =
+                PlaybackResolution(PlaybackResource("https://cdn.example.com/unused.mp3"))
+        }
+
+        PluginManager.musicSources += listOf(HttpMusicSource, nonAutoplaySource, autoplaySource)
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        val queue = TrackQueue()
+        val manager = AutoplayManager(
+            config = AutoplayConfig(enabled = true),
+            scope = scope,
+            minimumRefetchIntervalMs = 0L,
+            deferInitialFetch = false,
+        )
+        try {
+            manager.initialize(queue, listOf(HttpMusicSource, nonAutoplaySource, autoplaySource))
+            assertTrue(awaitCondition(timeoutMs = 1_500) { autoplayCalls.get() == 1 })
+            assertEquals(0, nonAutoplayCalls.get(), "non-autoplay source must not be polled during refetch")
+
+            val (ctrl, _) = freshController(queue)
+            ctrl.startNextIfStopped()
+            assertTrue(awaitCondition(timeoutMs = 1_500) { resolveCalls.get() == 1 })
+            Thread.sleep(150)
+
+            assertEquals(1, resolveCalls.get(), "controller must stop immediately instead of retrying when only HttpMusicSource/non-autoplay sources remain healthy")
+            assertEquals(1, autoplayCalls.get(), "AutoplayManager must not trigger redundant refetches because HttpMusicSource is registered")
+            assertEquals(0, nonAutoplayCalls.get())
+            assertNull(queue.nextTrack())
+            assertEquals(1, autoplayCalls.get(), "nextTrack() must not refetch when only non-autoplay sources are outside cooldown")
+        } finally {
+            manager.close()
+            PluginManager.musicSources -= listOf(HttpMusicSource, nonAutoplaySource, autoplaySource)
+        }
+    }
+
+    @Test
+    fun `stop during async autoResume prevents resurrecting stopped playback`() {
+        val sourceId = "async-stop-race-source"
+        val refreshStarted = CountDownLatch(1)
+        val allowRefreshFinish = CountDownLatch(1)
+        val nowEpoch = AtomicLong(1_700_000_000_000L)
+        val nowNanos = AtomicLong(1_000_000_000L)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                refreshStarted.countDown()
+                allowRefreshFinish.await(5, TimeUnit.SECONDS)
+                return PlaybackResolution(
+                    PlaybackResource("https://cdn.example.com/${track.id}-refreshed.mp3") {
+                        expiresAtEpochMs = nowEpoch.get() + 3_600_000L
+                    }
+                )
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            ctrl.epochMillisClock = { nowEpoch.get() }
+            ctrl.nanoClock = { nowNanos.get() }
+
+            val track = SAMPLE_TRACK.copy { id = "stop-race-1"; this.sourceId = sourceId }
+            ctrl.play(
+                track,
+                PlaybackResource("https://cdn.example.com/initial.mp3") {
+                    expiresAtEpochMs = nowEpoch.get() + 600_000L
+                }
+            )
+            ctrl.autoPause()
+            nowEpoch.addAndGet(550_000L)
+            nowNanos.addAndGet(550_000L * 1_000_000L)
+
+            ctrl.autoResume()
+            assertTrue(refreshStarted.await(1, TimeUnit.SECONDS))
+
+            ctrl.stop()
+            allowRefreshFinish.countDown()
+            Thread.sleep(150)
+
+            assertNull(ctrl.currentContext, "stop() during in-flight async autoResume must not resurrect stopped track")
+            assertFalse(ctrl.isAutoPaused)
+        } finally {
+            allowRefreshFinish.countDown()
             PluginManager.musicSources -= source
         }
     }

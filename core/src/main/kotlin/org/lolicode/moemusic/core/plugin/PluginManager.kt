@@ -24,8 +24,10 @@ import org.lolicode.moemusic.core.plugin.PluginManager.musicSources
 import org.lolicode.moemusic.core.plugin.PluginManager.playbackController
 import org.lolicode.moemusic.core.plugin.PluginManager.registerMusicSource
 import org.lolicode.moemusic.core.plugin.PluginManager.reset
+import org.lolicode.moemusic.core.playback.ServerPlaybackController
 import org.lolicode.moemusic.core.source.IdentifierResolutionService
 import org.lolicode.moemusic.core.source.SearchServiceImpl
+import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import org.lolicode.moemusic.core.ratelimit.RateLimitServiceImpl
 import org.lolicode.moemusic.core.ratelimit.RequestRateLimiter
 import org.slf4j.LoggerFactory
@@ -381,6 +383,10 @@ object PluginManager {
         listeners.forEach { listener ->
             runSafe(pluginId, "onConfigChanged") { listener(value) }
         }
+        (playbackController as? ServerPlaybackController)?.clearPlaybackCache()
+        musicSourceRegistrations.values
+            .filter { it.pluginId == pluginId }
+            .forEach { SourceUpstreamGuard.clearSource(it.source.id) }
         return listeners.size
     }
 
@@ -424,7 +430,7 @@ object PluginManager {
         check(serverRuntimeActive) {
             "MusicSource registration requires an active logical server runtime."
         }
-        registerMusicSource(source, "plugin '$pluginId'")
+        registerMusicSource(source, "plugin '$pluginId'", pluginId)
     }
 
     private fun pluginById(id: String): Plugin? =
@@ -517,7 +523,7 @@ object PluginManager {
         }
     }
 
-    private fun registerMusicSource(source: MusicSource, owner: String) {
+    private fun registerMusicSource(source: MusicSource, owner: String, pluginId: String? = null) {
         val existing = musicSourceRegistrations[source.id]
         if (existing != null) {
             throw DuplicateRegistrationException(
@@ -525,7 +531,7 @@ object PluginManager {
                         "refusing to register ${describeSource(source)} by $owner. Music source ids must be globally unique.",
             )
         }
-        musicSourceRegistrations[source.id] = MusicSourceRegistration(source, owner)
+        musicSourceRegistrations[source.id] = MusicSourceRegistration(source, owner, pluginId)
         musicSources.add(source)
         logger.info("Registered MusicSource: {} ({})", source.id, owner)
     }
@@ -539,6 +545,7 @@ object PluginManager {
     private data class MusicSourceRegistration(
         val source: MusicSource,
         val owner: String,
+        val pluginId: String? = null,
     )
 
     private data class RawCandidate(

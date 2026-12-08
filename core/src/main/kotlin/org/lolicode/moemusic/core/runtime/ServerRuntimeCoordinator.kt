@@ -199,6 +199,9 @@ object ServerRuntimeCoordinator {
         if (!serverRuntimeInitialized) return emptyList()
         Localization.validateConfiguredDefaultLanguage()
         ContentFilterRuleEditor.applyCurrentConfig()
+        if (::playbackController.isInitialized) {
+            playbackController.clearPlaybackCache()
+        }
         if (refreshAutoplayIfNeeded) {
             refreshAutoplayRuntimeIfNeeded()
         }

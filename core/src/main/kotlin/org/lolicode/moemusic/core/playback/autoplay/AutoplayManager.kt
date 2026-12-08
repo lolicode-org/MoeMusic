@@ -73,6 +73,7 @@ class AutoplayManager(
         if (closed) return
         if (!config.enabled) {
             queue.autoplaySupplier = null
+            queue.hasAvailableAutoplaySource = null
             onTracksAvailableCallback = null
             configuredSources = emptyList()
             initialFetchTriggered = false
@@ -85,6 +86,7 @@ class AutoplayManager(
         initialFetchTriggered = false
         onTracksAvailableCallback = onTracksAvailable
         queue.autoplaySupplier = { nextAutoplayTrack(snapshot) }
+        queue.hasAvailableAutoplaySource = { hasAvailableAutoplaySource() }
         if (!deferInitialFetch) {
             ensureInitialFetchTriggered()
         }
@@ -152,10 +154,12 @@ class AutoplayManager(
 
             if (selected == null) {
                 // Every track in the deck belongs to a cooled-down source; only refetch if another
-                // non-cooled-down source is available to supply fallback tracks.
+                // non-cooled-down autoplay-capable source is available to supply fallback tracks.
                 val deckSourceIds = deck.mapNotNullTo(HashSet()) { it.sourceId }
                 val hasOtherAvailableSource = sources.any { source ->
-                    source.id !in deckSourceIds && !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
+                    source.supportsAutoplay &&
+                        source.id !in deckSourceIds &&
+                        !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
                 }
                 if (hasOtherAvailableSource) {
                     triggerRefetch(sources)
@@ -171,8 +175,15 @@ class AutoplayManager(
         }
     }
 
+    internal fun hasAvailableAutoplaySource(): Boolean {
+        if (closed || !config.enabled) return false
+        return hasAnyAvailableSource(configuredSources)
+    }
+
     private fun hasAnyAvailableSource(sources: List<MusicSource>): Boolean =
-        sources.any { source -> !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK) }
+        sources.any { source ->
+            source.supportsAutoplay && !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
+        }
 
     private fun triggerRefetch(sources: List<MusicSource>, bypassThrottle: Boolean = false) {
         if (closed) return
@@ -194,6 +205,7 @@ class AutoplayManager(
             val maxPerSource = config.maxTracksPerSource
             val collected = mutableListOf<TrackInfo>()
             for (source in sources) {
+                if (!source.supportsAutoplay) continue
                 if (SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)) {
                     logger.debug(
                         "AutoplayManager: skipping source '{}' during refetch because playback circuit breaker is open.",

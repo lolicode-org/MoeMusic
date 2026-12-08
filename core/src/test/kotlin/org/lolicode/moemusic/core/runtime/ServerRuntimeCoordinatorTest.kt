@@ -17,6 +17,7 @@ import org.lolicode.moemusic.api.plugin.ServerRuntimeContext
 import org.lolicode.moemusic.api.plugin.pluginConfigSpec
 import org.lolicode.moemusic.api.service.*
 import org.lolicode.moemusic.core.plugin.PluginConfigIO
+import org.lolicode.moemusic.core.plugin.PluginManager
 import org.lolicode.moemusic.core.plugin.resetPluginTestState
 import org.lolicode.moemusic.core.protocol.PacketId
 import org.lolicode.moemusic.core.source.SourceOperationBucket
@@ -27,6 +28,7 @@ import java.util.*
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.*
 
@@ -171,6 +173,76 @@ class ServerRuntimeCoordinatorTest {
             ServerRuntimeCoordinator.reloadServerConfigFromDisk()
 
             assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
+        } finally {
+            configDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `applyReloadableServerConfig and plugin notifyConfigChanged clear playback cache and plugin breaker`() = runBlocking {
+        @Serializable
+        data class LiveCacheConfig(val playlistId: String = "initial")
+
+        val configDir = Files.createTempDirectory("moemusic-runtime-live-config-cache-test")
+        val resolveCalls = AtomicInteger(0)
+        val plugin = object : Plugin {
+            override val id: String = "live-cache-plugin"
+            override val version: String = "1.0.0"
+            override val supportedApiVersions: String = "*"
+            override val configSpec = pluginConfigSpec(::LiveCacheConfig) {
+                string("playlist_id", getter = LiveCacheConfig::playlistId, updater = { cfg, v -> cfg.copy(playlistId = v) })
+            }
+
+            override fun onServerRuntimeLoad(ctx: ServerRuntimeContext) {
+                ctx.registerMusicSource(object : MusicSource {
+                    override val id: String = "live-cache-source"
+                    override val supportsDeferredMetadataRefresh: Boolean = false
+                    override val supportsAutoplay: Boolean = false
+                    override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                        val call = resolveCalls.incrementAndGet()
+                        return PlaybackResolution(
+                            PlaybackResource("https://cdn.example.com/${track.id}-$call.mp3") {
+                                expiresAtEpochMs = System.currentTimeMillis() + 3_600_000L
+                            }
+                        )
+                    }
+                })
+            }
+        }
+        try {
+            MoeMusicApi.registerPlugin(plugin)
+            ServerRuntimeCoordinator.serverInit(
+                channel = NoopNetworkChannel,
+                configDir = configDir,
+                pluginServicesFactory = { _, _, _ -> testPluginServices },
+            )
+            val ctrl = ServerRuntimeCoordinator.playbackController
+            val track = TrackInfo("t1", "Track 1", emptyList(), 60_000L) { sourceId = "live-cache-source" }
+
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals(1, resolveCalls.get())
+
+            // Replaying before config change reuses cached playback URL.
+            ctrl.stop()
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals(1, resolveCalls.get())
+
+            // applyReloadableServerConfig clears playback cache.
+            ServerRuntimeCoordinator.applyReloadableServerConfig()
+            ctrl.stop()
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals(2, resolveCalls.get())
+
+            // PluginManager.notifyConfigChanged clears both playback cache and that plugin's breaker.
+            SourceUpstreamGuard.recordRateLimit("live-cache-source", SourceOperationBucket.PLAYBACK)
+            SourceUpstreamGuard.recordRateLimit("other-source", SourceOperationBucket.PLAYBACK)
+            PluginManager.notifyConfigChanged(plugin.id, LiveCacheConfig(playlistId = "updated"))
+            assertFalse(SourceUpstreamGuard.isOpen("live-cache-source", SourceOperationBucket.PLAYBACK))
+            assertTrue(SourceUpstreamGuard.isOpen("other-source", SourceOperationBucket.PLAYBACK))
+
+            ctrl.stop()
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals(3, resolveCalls.get())
         } finally {
             configDir.toFile().deleteRecursively()
         }

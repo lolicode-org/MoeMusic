@@ -115,7 +115,7 @@ class ServerPlaybackController(
             ): Boolean = size > MAX_PLAYBACK_CACHE_ENTRIES
         }
 
-    private val autoResumeLock = Any()
+    private val playbackStateLock = Any()
     private var autoResumeJob: Job? = null
     private var autoResumeGeneration: Long = 0L
 
@@ -415,10 +415,6 @@ class ServerPlaybackController(
             logger.warn("Refusing to play unavailable track '{}': {}", track.title, reason)
             return playFailed(track, fromAutoplay, reason)
         }
-        cancelAdvanceJob()
-        isAutoPaused = false  // explicit play clears any auto-pause state
-        autoStartPolicy = AutoStartPolicy.ALLOWED
-
         val finalTrack = sanitizeTrackForClient(track)
         if (playback.url.isBlank()) {
             logger.error("Refusing to play '{}' because the final playback resource URL is blank.", finalTrack.title)
@@ -435,9 +431,24 @@ class ServerPlaybackController(
                 return playFailed(finalTrack, fromAutoplay, playbackVerdict.reason)
             }
         }
-        cancelPendingAutoResume()
-        startGeneration += 1
         val serverStartMonotonic = System.nanoTime() + BUFFER_NS
+        val newContext = TrackContext(
+            track = finalTrack,
+            playback = playback,
+            state = PlaybackState.Playing(0L),
+            serverStartMonotonic = serverStartMonotonic,
+            serverResumeMonotonic = serverStartMonotonic,
+        )
+        synchronized(playbackStateLock) {
+            cancelPendingAutoResumeLocked()
+            cancelAdvanceJob()
+            isAutoPaused = false  // explicit play clears any auto-pause state
+            autoStartPolicy = AutoStartPolicy.ALLOWED
+            startGeneration += 1
+            currentContext = newContext
+            markCurrentPlaybackFresh(playback)
+            scheduleAdvance(finalTrack, positionMs = 0L, startDelayMs = BUFFER_NS / 1_000_000L)
+        }
         val msg = PlaybackSnapshotPush(
             snapshot = finalTrack.playbackSnapshot(
                 playback = playback,
@@ -448,14 +459,6 @@ class ServerPlaybackController(
             reason = PlaybackSnapshotPushReason.PLAYBACK_SNAPSHOT_PUSH_REASON_NEW_TRACK,
         )
         broadcast(PacketIds.PLAYBACK_SNAPSHOT_PUSH, msg.encode())
-        currentContext = TrackContext(
-            track = finalTrack,
-            playback = playback,
-            state = PlaybackState.Playing(0L),
-            serverStartMonotonic = serverStartMonotonic,
-            serverResumeMonotonic = serverStartMonotonic,
-        )
-        markCurrentPlaybackFresh(playback)
         eventBus.fire(
             OnPlaybackStarted(
                 track = finalTrack,
@@ -472,7 +475,6 @@ class ServerPlaybackController(
             finalTrack.durationMs,
         )
         logger.debug("Playback resource for '{}' resolved to url='{}' headers={}", finalTrack.title, playback.url, playback.headers.keys)
-        scheduleAdvance(finalTrack, positionMs = 0L, startDelayMs = BUFFER_NS / 1_000_000L)
         return PlayInternalResult.Started
     }
 
@@ -500,21 +502,29 @@ class ServerPlaybackController(
     }
 
     private fun pause(automatic: Boolean) {
-        cancelPendingAutoResume()
-        if (!automatic) {
-            isAutoPaused = false
-        }
-        val ctx = currentContext ?: return
-        if (ctx.state !is PlaybackState.Playing) return
-        val positionMs = ((System.nanoTime() - ctx.serverStartMonotonic) / 1_000_000L).coerceAtLeast(0L)
-        cancelAdvanceJob()
+        val paused = synchronized(playbackStateLock) {
+            cancelPendingAutoResumeLocked()
+            if (!automatic) {
+                isAutoPaused = false
+            }
+            val ctx = currentContext ?: return@synchronized null
+            if (ctx.state !is PlaybackState.Playing) return@synchronized null
+            if (automatic && isAutoPaused) return@synchronized null
+            val positionMs = ((System.nanoTime() - ctx.serverStartMonotonic) / 1_000_000L).coerceAtLeast(0L)
+            cancelAdvanceJob()
+            currentContext = ctx.copy(state = PlaybackState.Paused(positionMs))
+            if (automatic) {
+                isAutoPaused = true
+            }
+            ctx to positionMs
+        } ?: return
+        val (ctx, positionMs) = paused
         val msg = StateUpdate(
             state = PlaybackStateProto.PAUSED,
             position_ms = positionMs,
             position_anchor_server_monotonic = 0L,
         )
         broadcast(PacketIds.STATE_UPDATE, msg.encode())
-        currentContext = ctx.copy(state = PlaybackState.Paused(positionMs))
         eventBus.fire(
             OnPlaybackPaused(
                 track = ctx.track,
@@ -548,11 +558,7 @@ class ServerPlaybackController(
      * cancelled here and rebuilt only when playback resumes.
      */
     fun autoPause() {
-        cancelPendingAutoResume()
-        val ctx = currentContext ?: return
-        if (ctx.state !is PlaybackState.Playing || isAutoPaused) return
         pause(automatic = true)
-        isAutoPaused = true
     }
 
     /**
@@ -564,31 +570,44 @@ class ServerPlaybackController(
      * pending auto-resume while preserving [isAutoPaused].
      */
     fun autoResume() {
-        if (!isAutoPaused) return
-        if (!needsPlaybackRefreshNow(allowWhenPaused = true)) {
-            cancelPendingAutoResume()
-            isAutoPaused = false
-            resume(automatic = true)
-            return
-        }
-        val trackSessionId = currentTrackSessionId
-        val generation: Long
-        synchronized(autoResumeLock) {
+        val immediate = synchronized(playbackStateLock) {
             if (!isAutoPaused) return
-            autoResumeJob?.cancel()
-            autoResumeGeneration += 1
-            generation = autoResumeGeneration
-            autoResumeJob = scope.launch {
-                val refreshed = refreshCurrentPlaybackIfDueSuspend("resume") ?: return@launch
-                synchronized(autoResumeLock) {
-                    if (!isAutoPaused || autoResumeGeneration != generation || currentTrackSessionId != trackSessionId) {
-                        return@launch
-                    }
-                    isAutoPaused = false
-                    autoResumeJob = null
-                }
-                finishResume(refreshed, automatic = true)
+            val ctx = currentContext
+            if (ctx == null) {
+                cancelPendingAutoResumeLocked()
+                isAutoPaused = false
+                return
             }
+            if (!needsPlaybackRefreshNow(allowWhenPaused = true)) {
+                cancelPendingAutoResumeLocked()
+                isAutoPaused = false
+                commitResumeLocked(ctx)
+            } else {
+                val trackSessionId = currentTrackSessionId
+                autoResumeJob?.cancel()
+                autoResumeGeneration += 1
+                val generation = autoResumeGeneration
+                autoResumeJob = scope.launch {
+                    val refreshed = refreshCurrentPlaybackIfDueSuspend("resume") ?: return@launch
+                    val resumed = synchronized(playbackStateLock) {
+                        if (!isAutoPaused ||
+                            autoResumeGeneration != generation ||
+                            currentTrackSessionId != trackSessionId
+                        ) {
+                            return@synchronized null
+                        }
+                        val latest = currentContext ?: return@synchronized null
+                        isAutoPaused = false
+                        autoResumeJob = null
+                        commitResumeLocked(latest.copy(track = refreshed.track, playback = refreshed.playback))
+                    } ?: return@launch
+                    emitResumeBroadcastAndEvent(resumed, automatic = true)
+                }
+                null
+            }
+        }
+        if (immediate != null) {
+            emitResumeBroadcastAndEvent(immediate, automatic = true)
         }
     }
 
@@ -597,63 +616,79 @@ class ServerPlaybackController(
      * then broadcasts [StateUpdate].
      */
     override fun resume() {
-        cancelPendingAutoResume()
-        isAutoPaused = false
-        resume(automatic = false)
-    }
-
-    private fun resume(automatic: Boolean) {
-        val ctx = currentContext
-        if (ctx == null) {
-            allowAutoStart()
+        val trackSessionId = synchronized(playbackStateLock) {
+            cancelPendingAutoResumeLocked()
+            isAutoPaused = false
+            if (currentContext == null) {
+                allowAutoStartLocked()
+                null
+            } else {
+                currentTrackSessionId
+            }
+        }
+        if (trackSessionId == null) {
             startNextIfStopped()
             return
         }
 
-        val refreshReadyContext = refreshCurrentPlaybackIfDue("resume") ?: return
-        finishResume(refreshReadyContext, automatic)
+        val refreshed = refreshCurrentPlaybackIfDue("resume") ?: return
+        val resumed = synchronized(playbackStateLock) {
+            if (currentTrackSessionId != trackSessionId) return@synchronized null
+            val latest = currentContext ?: return@synchronized null
+            commitResumeLocked(latest.copy(track = refreshed.track, playback = refreshed.playback))
+        } ?: return
+        emitResumeBroadcastAndEvent(resumed, automatic = false)
     }
 
-    private fun finishResume(refreshReadyContext: TrackContext, automatic: Boolean) {
-        val pausePos = (refreshReadyContext.state as? PlaybackState.Paused)?.positionMs ?: return
+    private fun commitResumeLocked(refreshReadyContext: TrackContext): ResumedTransition? {
+        val pausePos = (refreshReadyContext.state as? PlaybackState.Paused)?.positionMs ?: return null
         autoStartPolicy = AutoStartPolicy.ALLOWED
         val anchorServerMonotonic = System.nanoTime()
         val newStart = anchorServerMonotonic - pausePos * 1_000_000L
-        val msg = StateUpdate(
-            state = PlaybackStateProto.PLAYING,
-            position_ms = pausePos,
-            position_anchor_server_monotonic = anchorServerMonotonic,
-            playback = refreshReadyContext.playback.toProto(),
-        )
-        broadcast(PacketIds.STATE_UPDATE, msg.encode())
         currentContext = refreshReadyContext.copy(
             state = PlaybackState.Playing(pausePos),
             serverStartMonotonic = newStart,
             serverResumeMonotonic = anchorServerMonotonic,
         )
         scheduleAdvance(refreshReadyContext.track, positionMs = pausePos)
+        return ResumedTransition(
+            track = refreshReadyContext.track,
+            playback = refreshReadyContext.playback,
+            positionMs = pausePos,
+            anchorServerMonotonic = anchorServerMonotonic,
+        )
+    }
+
+    private fun emitResumeBroadcastAndEvent(resumed: ResumedTransition, automatic: Boolean) {
+        val msg = StateUpdate(
+            state = PlaybackStateProto.PLAYING,
+            position_ms = resumed.positionMs,
+            position_anchor_server_monotonic = resumed.anchorServerMonotonic,
+            playback = resumed.playback.toProto(),
+        )
+        broadcast(PacketIds.STATE_UPDATE, msg.encode())
         eventBus.fire(
             OnPlaybackResumed(
-                track = refreshReadyContext.track,
-                positionMs = pausePos,
+                track = resumed.track,
+                positionMs = resumed.positionMs,
                 automatic = automatic,
             )
         )
         if (automatic) {
             logger.info(
                 "Playback auto-resumed (active listener joined): source={} id={} title='{}' positionMs={}",
-                refreshReadyContext.track.sourceId.orEmpty(),
-                refreshReadyContext.track.id,
-                refreshReadyContext.track.title,
-                pausePos,
+                resumed.track.sourceId.orEmpty(),
+                resumed.track.id,
+                resumed.track.title,
+                resumed.positionMs,
             )
         } else {
             logger.info(
                 "Playback resumed: source={} id={} title='{}' positionMs={}",
-                refreshReadyContext.track.sourceId.orEmpty(),
-                refreshReadyContext.track.id,
-                refreshReadyContext.track.title,
-                pausePos,
+                resumed.track.sourceId.orEmpty(),
+                resumed.track.id,
+                resumed.track.title,
+                resumed.positionMs,
             )
         }
     }
@@ -663,64 +698,84 @@ class ServerPlaybackController(
      * Broadcasts [StateUpdate] with an immediate position anchor when currently playing.
      */
     override fun seek(positionMs: Long) {
-        val initialContext = currentContext ?: return
-        val ctx = if (initialContext.state is PlaybackState.Playing) {
+        val (trackSessionId, shouldRefresh) = synchronized(playbackStateLock) {
+            val initialContext = currentContext ?: return
+            currentTrackSessionId to (initialContext.state is PlaybackState.Playing)
+        }
+        val refreshed = if (shouldRefresh) {
             refreshCurrentPlaybackIfDue("seek") ?: return
         } else {
-            currentContext ?: return
+            null
         }
-        val normalizedPositionMs = normalizePosition(positionMs, ctx.track.durationMs)
-        if (normalizedPositionMs != positionMs) {
+        val transition = synchronized(playbackStateLock) {
+            if (currentTrackSessionId != trackSessionId) return@synchronized null
+            val live = currentContext ?: return@synchronized null
+            val ctx = if (refreshed != null) {
+                live.copy(track = refreshed.track, playback = refreshed.playback)
+            } else {
+                live
+            }
+            val normalizedPositionMs = normalizePosition(positionMs, ctx.track.durationMs)
+            val isPlaying = ctx.state is PlaybackState.Playing
+            val anchorServerMonotonic = if (isPlaying) System.nanoTime() else 0L
+            val newStart = if (isPlaying) {
+                anchorServerMonotonic - normalizedPositionMs * 1_000_000L
+            } else {
+                ctx.serverStartMonotonic
+            }
+            val newState =
+                if (isPlaying) PlaybackState.Playing(normalizedPositionMs) else PlaybackState.Paused(normalizedPositionMs)
+            currentContext = ctx.copy(
+                state = newState,
+                serverStartMonotonic = newStart,
+                serverResumeMonotonic = if (isPlaying) anchorServerMonotonic else ctx.serverResumeMonotonic,
+            )
+            if (isPlaying) {
+                scheduleAdvance(ctx.track, positionMs = normalizedPositionMs)
+            } else {
+                cancelAdvanceJob()
+            }
+            SeekTransition(
+                track = ctx.track,
+                playback = ctx.playback,
+                normalizedPositionMs = normalizedPositionMs,
+                isPlaying = isPlaying,
+                anchorServerMonotonic = anchorServerMonotonic,
+            )
+        } ?: return
+
+        if (transition.normalizedPositionMs != positionMs) {
             logger.warn(
                 "Playback seek position clamped: requestedMs={} normalizedMs={} source={} id={} title='{}'",
                 positionMs,
-                normalizedPositionMs,
-                ctx.track.sourceId.orEmpty(),
-                ctx.track.id,
-                ctx.track.title,
+                transition.normalizedPositionMs,
+                transition.track.sourceId.orEmpty(),
+                transition.track.id,
+                transition.track.title,
             )
         }
-        val isPlaying = ctx.state is PlaybackState.Playing
-        val anchorServerMonotonic = if (isPlaying) System.nanoTime() else 0L
-        val newStart = if (isPlaying) {
-            anchorServerMonotonic - normalizedPositionMs * 1_000_000L
-        } else {
-            ctx.serverStartMonotonic
-        }
-        val protoState = if (isPlaying) PlaybackStateProto.PLAYING else PlaybackStateProto.PAUSED
+        val protoState = if (transition.isPlaying) PlaybackStateProto.PLAYING else PlaybackStateProto.PAUSED
         val msg = StateUpdate(
             state = protoState,
-            position_ms = normalizedPositionMs,
-            position_anchor_server_monotonic = anchorServerMonotonic,
-            playback = if (isPlaying) ctx.playback.toProto() else null,
+            position_ms = transition.normalizedPositionMs,
+            position_anchor_server_monotonic = transition.anchorServerMonotonic,
+            playback = if (transition.isPlaying) transition.playback.toProto() else null,
         )
         broadcast(PacketIds.STATE_UPDATE, msg.encode())
-        val newState =
-            if (isPlaying) PlaybackState.Playing(normalizedPositionMs) else PlaybackState.Paused(normalizedPositionMs)
-        currentContext = ctx.copy(
-            state = newState,
-            serverStartMonotonic = newStart,
-            serverResumeMonotonic = if (isPlaying) anchorServerMonotonic else ctx.serverResumeMonotonic,
-        )
-        if (isPlaying) {
-            scheduleAdvance(ctx.track, positionMs = normalizedPositionMs)
-        } else {
-            cancelAdvanceJob()
-        }
         eventBus.fire(
             OnPlaybackSeeked(
-                track = ctx.track,
-                positionMs = normalizedPositionMs,
-                wasPlaying = isPlaying,
+                track = transition.track,
+                positionMs = transition.normalizedPositionMs,
+                wasPlaying = transition.isPlaying,
             )
         )
         logger.info(
             "Playback seeked: source={} id={} title='{}' positionMs={} wasPlaying={}",
-            ctx.track.sourceId.orEmpty(),
-            ctx.track.id,
-            ctx.track.title,
-            normalizedPositionMs,
-            isPlaying,
+            transition.track.sourceId.orEmpty(),
+            transition.track.id,
+            transition.track.title,
+            transition.normalizedPositionMs,
+            transition.isPlaying,
         )
     }
 
@@ -1054,7 +1109,7 @@ class ServerPlaybackController(
                     if (stopWhenExhausted) stop(manual = false)
                     return
                 }
-                if (!hasAnyAvailableRegisteredSource()) {
+                if (!hasAnyAvailableAutoplayCandidate()) {
                     if (stopWhenExhausted) stop(manual = false)
                     return
                 }
@@ -1160,30 +1215,33 @@ class ServerPlaybackController(
     }
 
     private fun stop(manual: Boolean) {
-        cancelPendingAutoResume()
-        val stoppedTrack = currentContext?.track ?: return
-        cancelAdvanceJob()
-        isAutoPaused = false
-        if (manual) {
-            autoStartPolicy = AutoStartPolicy.BLOCKED_BY_MANUAL_STOP
-            startGeneration += 1
-            synchronized(advanceLock) {
-                advancingGeneration = null
+        val stoppedTrack = synchronized(playbackStateLock) {
+            cancelPendingAutoResumeLocked()
+            val track = currentContext?.track ?: return@synchronized null
+            cancelAdvanceJob()
+            isAutoPaused = false
+            if (manual) {
+                autoStartPolicy = AutoStartPolicy.BLOCKED_BY_MANUAL_STOP
+                startGeneration += 1
+                synchronized(advanceLock) {
+                    advancingGeneration = null
+                }
+            } else {
+                autoStartPolicy = AutoStartPolicy.ALLOWED
             }
-        } else {
-            autoStartPolicy = AutoStartPolicy.ALLOWED
-        }
+            currentContext = null
+            currentTrackSource = null
+            currentTrackEnqueuedBy = null
+            inFlightNextTrack = null
+            clearCurrentPlaybackRefreshState()
+            track
+        } ?: return
         val msg = StateUpdate(
             state = PlaybackStateProto.STOPPED,
             position_ms = 0L,
             position_anchor_server_monotonic = 0L,
         )
         broadcast(PacketIds.STATE_UPDATE, msg.encode())
-        currentContext = null
-        currentTrackSource = null
-        currentTrackEnqueuedBy = null
-        inFlightNextTrack = null
-        clearCurrentPlaybackRefreshState()
         eventBus.fire(OnPlaybackStopped(stoppedTrack, manual))
         logger.info(
             "Playback stopped: source={} id={} title='{}' manual={}",
@@ -1195,6 +1253,12 @@ class ServerPlaybackController(
     }
 
     private fun allowAutoStart() {
+        synchronized(playbackStateLock) {
+            allowAutoStartLocked()
+        }
+    }
+
+    private fun allowAutoStartLocked() {
         autoStartPolicy = AutoStartPolicy.ALLOWED
         startGeneration += 1
         synchronized(advanceLock) {
@@ -1247,12 +1311,10 @@ class ServerPlaybackController(
         advanceJob = null
     }
 
-    private fun cancelPendingAutoResume() {
-        synchronized(autoResumeLock) {
-            autoResumeGeneration += 1
-            autoResumeJob?.cancel()
-            autoResumeJob = null
-        }
+    private fun cancelPendingAutoResumeLocked() {
+        autoResumeGeneration += 1
+        autoResumeJob?.cancel()
+        autoResumeJob = null
     }
 
     private fun refreshCurrentPlaybackIfDue(reason: String): TrackContext? {
@@ -1297,10 +1359,15 @@ class ServerPlaybackController(
                     val playback = refreshed.value.playback
                     when (MediaUrlPolicy.evaluate(playback.url, serverOutboundPolicy())) {
                         MediaUrlPolicyResult.Allow -> {
-                            val updated = current.copy(track = refreshedTrack, playback = playback)
-                            currentContext = updated
-                            markCurrentPlaybackFresh(playback)
-                            logger.debug("Refreshed playback resource for '{}' due to {}.", current.track.title, reason)
+                            val updated = synchronized(playbackStateLock) {
+                                val live = currentContext ?: return@synchronized null
+                                if (currentTrackSessionId != trackSessionId) return@synchronized live
+                                val next = live.copy(track = refreshedTrack, playback = playback)
+                                currentContext = next
+                                markCurrentPlaybackFresh(playback)
+                                next
+                            } ?: return@withLock null
+                            logger.debug("Refreshed playback resource for '{}' due to {}.", updated.track.title, reason)
                             updated
                         }
 
@@ -1341,13 +1408,14 @@ class ServerPlaybackController(
                 sid != null && !SourceUpstreamGuard.isOpen(sid, SourceOperationBucket.PLAYBACK)
             }
         }
-        return queue.autoplaySupplier != null && hasAnyAvailableRegisteredSource()
+        return queue.autoplaySupplier != null && hasAnyAvailableAutoplayCandidate()
     }
 
-    private fun hasAnyAvailableRegisteredSource(): Boolean =
-        PluginManager.musicSourceSnapshot().any { source ->
-            !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
-        }
+    private fun hasAnyAvailableAutoplayCandidate(): Boolean =
+        queue.hasAvailableAutoplaySource?.invoke()
+            ?: PluginManager.musicSourceSnapshot().any { source ->
+                source.supportsAutoplay && !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
+            }
 
     private fun lookupCachedPlaybackResolution(key: PlaybackCacheKey): PlaybackResolution? {
         val nowEpochMs = epochMillisClock()
@@ -1532,6 +1600,21 @@ class ServerPlaybackController(
     private data class ResolvedPlayback(
         val track: TrackInfo,
         val playback: PlaybackResource,
+    )
+
+    private data class ResumedTransition(
+        val track: TrackInfo,
+        val playback: PlaybackResource,
+        val positionMs: Long,
+        val anchorServerMonotonic: Long,
+    )
+
+    private data class SeekTransition(
+        val track: TrackInfo,
+        val playback: PlaybackResource,
+        val normalizedPositionMs: Long,
+        val isPlaying: Boolean,
+        val anchorServerMonotonic: Long,
     )
 
     private companion object {

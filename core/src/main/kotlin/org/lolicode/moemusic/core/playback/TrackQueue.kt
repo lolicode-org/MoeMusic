@@ -58,6 +58,13 @@ class TrackQueue {
     @Volatile
     var autoplaySupplier: (() -> TrackInfo?)? = null
 
+    /**
+     * Optional capability probe installed by [org.lolicode.moemusic.core.playback.autoplay.AutoplayManager]
+     * reporting whether at least one autoplay-capable source is outside rate-limit cooldown.
+     */
+    @Volatile
+    internal var hasAvailableAutoplaySource: (() -> Boolean)? = null
+
     /** Add a track to the user-submitted queue (highest priority). */
     fun enqueueUser(track: TrackInfo, enqueuedBy: UUID? = null) {
         synchronized(queueLock) {
