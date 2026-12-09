@@ -2,6 +2,7 @@ package org.lolicode.moemusic.core.playback
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -611,7 +612,7 @@ class ServerPlaybackController internal constructor(
         generation: Long,
         requireAutoStartPermission: Boolean,
     ) {
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var started = false
             try {
                 started = startNextPlayableTrack(
@@ -623,6 +624,7 @@ class ServerPlaybackController internal constructor(
                 synchronized(stateLock) {
                     if (advancingGeneration == generation) {
                         advancingGeneration = null
+                        advanceSelectionJob = null
                     }
                 }
             }
@@ -630,10 +632,18 @@ class ServerPlaybackController internal constructor(
                 scheduleRecoveryIfNeeded()
             }
         }
-        synchronized(stateLock) {
+        val shouldStart = synchronized(stateLock) {
             if (advancingGeneration == generation) {
                 advanceSelectionJob = job
+                true
+            } else {
+                false
             }
+        }
+        if (shouldStart) {
+            job.start()
+        } else {
+            job.cancel()
         }
     }
 
@@ -1400,6 +1410,7 @@ class ServerPlaybackController internal constructor(
         startingFromStopped: Boolean,
     ): Boolean =
         startGeneration == generation &&
+            advancingGeneration == generation &&
             (!requireAutoStartPermission || autoStartPolicy == AutoStartPolicy.ALLOWED) &&
             (!startingFromStopped || currentContext == null)
 

@@ -9,8 +9,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * plugins that proxy playback to other client implementations.
  *
  * Thread-safety & lock order (acyclic DAG):
- * - [callbackLock] serializes controller notifications (`callbackLock -> playbackController.stateLock -> lock`).
+ * - [callbackLock] serializes controller notifications (`callbackLock -> publishLock -> stateLock -> lock`).
  * - [lock] guards lease bookkeeping only and is never held while invoking controller methods.
+ * - Callers (including external bridge plugins) must not synchronously invoke `acquire()`/`release()`
+ *   from inside synchronous `EventBus` playback callbacks (which run under `publishLock`).
  * - Notifications reconcile the live `(sessionActive && heldLeases.isNotEmpty())` level against
  *   [lastAppliedActiveAudience], eliminating `0->1` / `1->0` and `clearSession()` callback reordering.
  */
