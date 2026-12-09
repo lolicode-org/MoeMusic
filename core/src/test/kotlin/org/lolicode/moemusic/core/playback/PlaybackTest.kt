@@ -3,6 +3,7 @@ package org.lolicode.moemusic.core.playback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -2199,6 +2200,7 @@ class ServerPlaybackControllerTest {
                     SAMPLE_TRACK.copy { id = "ap-1"; sourceId = id },
                     SAMPLE_TRACK.copy { id = "ap-2"; sourceId = id },
                     SAMPLE_TRACK.copy { id = "ap-3"; sourceId = id },
+                    SAMPLE_TRACK.copy { id = "ap-4"; sourceId = id },
                 ).map { it.copy { sourceId = "autoplay-only-source" } }
             }
             override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
@@ -2220,6 +2222,7 @@ class ServerPlaybackControllerTest {
         PluginManager.musicSources += listOf(HttpMusicSource, nonAutoplaySource, autoplaySource)
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         val queue = TrackQueue()
+        val loadedLatch = CountDownLatch(1)
         val manager = AutoplayManager(
             config = AutoplayConfig(enabled = true),
             scope = scope,
@@ -2227,8 +2230,11 @@ class ServerPlaybackControllerTest {
             deferInitialFetch = false,
         )
         try {
-            manager.initialize(queue, listOf(HttpMusicSource, nonAutoplaySource, autoplaySource))
-            assertTrue(awaitCondition(timeoutMs = 1_500) { autoplayCalls.get() == 1 })
+            manager.initialize(queue, listOf(HttpMusicSource, nonAutoplaySource, autoplaySource)) {
+                loadedLatch.countDown()
+            }
+            assertTrue(loadedLatch.await(2, TimeUnit.SECONDS))
+            assertEquals(1, autoplayCalls.get())
             assertEquals(0, nonAutoplayCalls.get(), "non-autoplay source must not be polled during refetch")
 
             val (ctrl, _) = freshController(queue)
@@ -2295,6 +2301,135 @@ class ServerPlaybackControllerTest {
             assertFalse(ctrl.isAutoPaused)
         } finally {
             allowRefreshFinish.countDown()
+            PluginManager.musicSources -= source
+        }
+    }
+
+    @Test
+    fun `autoplay manager preserves remaining healthy tracks across consecutive pops`() {
+        val fetchCalls = AtomicInteger(0)
+        val latch = CountDownLatch(1)
+        val source = object : MusicSource {
+            override val id: String = "multi-deck-autoplay"
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+            override suspend fun getAutoplayTracks(): List<TrackInfo> {
+                fetchCalls.incrementAndGet()
+                return (1..6).map { idx ->
+                    SAMPLE_TRACK.copy { id = "deck-$idx"; sourceId = "multi-deck-autoplay" }
+                }
+            }
+        }
+        val queue = TrackQueue()
+        val manager = AutoplayManager(
+            config = AutoplayConfig(enabled = true, maxTracksPerSource = 10),
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+            minimumRefetchIntervalMs = 60_000L,
+            deferInitialFetch = false,
+        )
+        try {
+            manager.initialize(queue, listOf(source)) { latch.countDown() }
+            assertTrue(latch.await(2, TimeUnit.SECONDS))
+            assertEquals(1, fetchCalls.get())
+
+            val popped = (1..6).mapNotNull { queue.nextTrack()?.track?.id }
+            assertEquals(6, popped.size, "every fetched autoplay track must be popped instead of discarded on first pop")
+            assertEquals(6, popped.toSet().size)
+            assertEquals(1, fetchCalls.get(), "deck should serve all 6 tracks without refetching within throttle window")
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun `startNextPlayableTrack skips multiple rate-limited user tracks to reach healthy track while preserving them`() {
+        val limitedId = "limited-multi-preserve"
+        val healthyId = "healthy-multi-preserve"
+        val limitedCalls = AtomicInteger(0)
+        val healthyCalls = AtomicInteger(0)
+
+        val limitedSource = object : MusicSource {
+            override val id: String = limitedId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                limitedCalls.incrementAndGet()
+                throw SourceRateLimitException()
+            }
+        }
+        val healthySource = object : MusicSource {
+            override val id: String = healthyId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                healthyCalls.incrementAndGet()
+                return PlaybackResolution(PlaybackResource("https://cdn.example.com/${track.id}.mp3"))
+            }
+        }
+        PluginManager.musicSources += listOf(limitedSource, healthySource)
+        try {
+            val queue = TrackQueue()
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "bad-1"; sourceId = limitedId })
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "bad-2"; sourceId = limitedId })
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "bad-3"; sourceId = limitedId })
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "good-1"; sourceId = healthyId })
+            val (ctrl, _) = freshController(queue)
+
+            ctrl.startNextIfStopped()
+            assertTrue(awaitCondition(timeoutMs = 1_500) { ctrl.currentContext?.track?.id == "good-1" })
+            assertEquals(1, limitedCalls.get())
+            assertEquals(1, healthyCalls.get())
+            assertEquals(
+                listOf("bad-2", "bad-3"),
+                queue.userQueueSnapshot().map { it.id },
+                "deferred rate-limited user tracks should stay queued in FIFO order",
+            )
+        } finally {
+            PluginManager.musicSources -= listOf(limitedSource, healthySource)
+        }
+    }
+
+    @Test
+    fun `clearPlaybackCache drops stale in-flight resolve write-back`() = runBlocking {
+        val sourceId = "cache-gen-source"
+        val firstResolveStarted = CountDownLatch(1)
+        val allowFirstResolveFinish = CountDownLatch(1)
+        val resolveCalls = AtomicInteger(0)
+        val nowEpoch = AtomicLong(1_700_000_000_000L)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                val call = resolveCalls.incrementAndGet()
+                if (call == 1) {
+                    firstResolveStarted.countDown()
+                    allowFirstResolveFinish.await(5, TimeUnit.SECONDS)
+                }
+                return PlaybackResolution(
+                    PlaybackResource("https://cdn.example.com/v$call.mp3") {
+                        expiresAtEpochMs = nowEpoch.get() + 3_600_000L
+                    }
+                )
+            }
+        }
+        PluginManager.musicSources += source
+        try {
+            val (ctrl, _) = freshController()
+            ctrl.epochMillisClock = { nowEpoch.get() }
+            val track = SAMPLE_TRACK.copy { id = "gen-1"; this.sourceId = sourceId }
+
+            val firstJob = CoroutineScope(Dispatchers.IO).launch {
+                ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            }
+            assertTrue(firstResolveStarted.await(2, TimeUnit.SECONDS))
+            ctrl.clearPlaybackCache()
+            allowFirstResolveFinish.countDown()
+            firstJob.join()
+            assertEquals("https://cdn.example.com/v1.mp3", ctrl.currentContext?.playback?.url)
+
+            // Next play must not reuse v1 from cache because clearPlaybackCache() invalidated its generation.
+            ctrl.submitTrack(track, null, TrackAddMode.PLAY_NOW)
+            assertEquals(2, resolveCalls.get())
+            assertEquals("https://cdn.example.com/v2.mp3", ctrl.currentContext?.playback?.url)
+        } finally {
+            allowFirstResolveFinish.countDown()
             PluginManager.musicSources -= source
         }
     }

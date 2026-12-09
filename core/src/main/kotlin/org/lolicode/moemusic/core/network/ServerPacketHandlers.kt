@@ -29,6 +29,7 @@ import org.lolicode.moemusic.core.session.UserSessionRegistry
 import org.lolicode.moemusic.core.source.SelectionSessionManager
 import org.lolicode.moemusic.core.transport.FramedPayloadCodec
 import org.lolicode.moemusic.core.transport.NetworkChannel
+import org.lolicode.moemusic.core.user.UserActionServiceImpl
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
@@ -808,7 +809,54 @@ class ServerPacketHandlers(
                 ServerRuntimeCoordinator.playbackController.needsPlaybackRefreshNow(
                     allowWhenPaused = action == PlaybackAction.RESUME,
                 )
-            val executeControl: () -> Unit = {
+            val sendResponse: (PlaybackControlResponse) -> Unit = { response ->
+                sendToClient(sender, PacketIds.PLAYBACK_CONTROL_RESPONSE, response.encode())
+                logger.debug(
+                    "Playback control from {}: action={} posMs={} result={}",
+                    sender.displayName,
+                    msg.action,
+                    msg.position_ms,
+                    when {
+                        response.failure.isNotBlank() -> "REJECTED '${response.failure}'"
+                        response.success.isNotBlank() -> "OK '${response.success}'"
+                        else -> "OK"
+                    },
+                )
+            }
+            if (needsAsyncRefresh) {
+                ServerRuntimeCoordinator.launchServerSessionTask {
+                    val response = try {
+                        val service = ServerRuntimeCoordinator.userActionService
+                        val outcome = if (service is UserActionServiceImpl) {
+                            service.controlPlaybackAsync(
+                                action = action,
+                                requester = sender,
+                                positionMs = msg.position_ms,
+                            )
+                        } else {
+                            service.controlPlayback(
+                                action = action,
+                                requester = sender,
+                                positionMs = msg.position_ms,
+                            )
+                        }
+                        PlaybackControlResponse(
+                            failure = outcome.failure?.let { render(sender, it) }.orEmpty(),
+                            success = outcome.success?.let { render(sender, it) }.orEmpty(),
+                            request_id = msg.request_id,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logHandledFailure("PlaybackControlRequest", sender, e)
+                        PlaybackControlResponse(
+                            failure = render(sender, UserFacingErrors.classify(e)),
+                            request_id = msg.request_id,
+                        )
+                    }
+                    sendResponse(response)
+                }
+            } else {
                 val response = try {
                     val outcome = ServerRuntimeCoordinator.userActionService.controlPlayback(
                         action = action,
@@ -829,23 +877,7 @@ class ServerPacketHandlers(
                         request_id = msg.request_id,
                     )
                 }
-                sendToClient(sender, PacketIds.PLAYBACK_CONTROL_RESPONSE, response.encode())
-                logger.debug(
-                    "Playback control from {}: action={} posMs={} result={}",
-                    sender.displayName,
-                    msg.action,
-                    msg.position_ms,
-                    when {
-                        response.failure.isNotBlank() -> "REJECTED '${response.failure}'"
-                        response.success.isNotBlank() -> "OK '${response.success}'"
-                        else -> "OK"
-                    },
-                )
-            }
-            if (needsAsyncRefresh) {
-                ServerRuntimeCoordinator.launchServerSessionTask { executeControl() }
-            } else {
-                executeControl()
+                sendResponse(response)
             }
         }
 
@@ -972,15 +1004,19 @@ class ServerPacketHandlers(
         if (!ServerRuntimeCoordinator.serverRuntimeInitialized) return
         val controller = ServerRuntimeCoordinator.playbackController
         if (!controller.needsPlaybackRefreshNow()) {
-            controller.buildPlaybackSnapshot()?.let { snapshot ->
-                sendCatchUpSnapshotPayload(user, snapshot)
+            controller.publishCatchUpSnapshot { snapshot ->
+                if (UserSessionRegistry.getActive(user.id) != null) {
+                    sendCatchUpSnapshotPayload(user, snapshot)
+                }
             }
             return
         }
         ServerRuntimeCoordinator.launchServerSessionTask {
-            val snapshot = controller.buildPlaybackSnapshotAsync() ?: return@launchServerSessionTask
-            if (UserSessionRegistry.getActive(user.id) == null) return@launchServerSessionTask
-            sendCatchUpSnapshotPayload(user, snapshot)
+            controller.publishCatchUpSnapshotAsync { snapshot ->
+                if (UserSessionRegistry.getActive(user.id) != null) {
+                    sendCatchUpSnapshotPayload(user, snapshot)
+                }
+            }
         }
     }
 

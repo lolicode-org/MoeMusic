@@ -9,6 +9,7 @@ import org.lolicode.moemusic.api.model.TrackAddMode
 import org.lolicode.moemusic.api.model.TrackInfo
 import org.lolicode.moemusic.api.permission.MoeMusicPermission
 import org.lolicode.moemusic.api.service.*
+import org.lolicode.moemusic.core.playback.ServerPlaybackController
 import org.lolicode.moemusic.core.ratelimit.RequestRateLimiter
 import org.slf4j.LoggerFactory
 import java.util.UUID
@@ -237,6 +238,45 @@ class UserActionServiceImpl(
                     voteToSkipHandler(requester.id)
                 }
             }
+        }
+    }
+
+    /**
+     * Suspending counterpart to [controlPlayback] for actions (`RESUME`/`SEEK`) that may perform an
+     * upstream playback URL refresh on a session coroutine, avoiding `runBlocking` so session
+     * teardown cleanly cancels in-flight refreshes.
+     */
+    internal suspend fun controlPlaybackAsync(
+        action: PlaybackAction,
+        requester: MoeMusicUser?,
+        positionMs: Long = 0L,
+    ): PlaybackActionOutcome {
+        val serverController = playbackController as? ServerPlaybackController
+        if (requester == null) {
+            when (action) {
+                PlaybackAction.RESUME -> serverController?.resumeAsync() ?: playbackController.resume()
+                PlaybackAction.SEEK -> serverController?.seekAsync(positionMs) ?: playbackController.seek(positionMs)
+                else -> performPlaybackAction(action, positionMs)
+            }
+            return PlaybackActionOutcome()
+        }
+
+        return when (action) {
+            PlaybackAction.RESUME -> {
+                permissionService.require(MoeMusicPermission.PLAYBACK_CONTROL, requester)
+                checkPlaybackControlRateLimit(requester)
+                serverController?.resumeAsync() ?: playbackController.resume()
+                PlaybackActionOutcome()
+            }
+
+            PlaybackAction.SEEK -> {
+                permissionService.require(MoeMusicPermission.PLAYBACK_CONTROL, requester)
+                checkPlaybackControlRateLimit(requester)
+                serverController?.seekAsync(positionMs) ?: playbackController.seek(positionMs)
+                PlaybackActionOutcome()
+            }
+
+            else -> controlPlayback(action, requester, positionMs)
         }
     }
 

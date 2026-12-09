@@ -13,6 +13,7 @@ import org.lolicode.moemusic.core.playback.TrackQueue
 import org.lolicode.moemusic.core.source.SourceOperationBucket
 import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import org.slf4j.LoggerFactory
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages server-side autoplay.
@@ -39,7 +40,7 @@ class AutoplayManager(
     @Volatile private var closed: Boolean = false
 
     /** True while an async refetch is in progress — prevents stacking parallel fetches. */
-    @Volatile private var refetchInProgress: Boolean = false
+    private val refetchInProgress = AtomicBoolean(false)
 
     /** Timestamp of the most recent completed refetch, used to throttle empty/all-fail loops. */
     @Volatile private var lastRefetchCompletedAtNanos: Long = 0L
@@ -100,7 +101,7 @@ class AutoplayManager(
     fun ensureInitialFetchTriggered() {
         if (closed || !config.enabled) return
         val sources = configuredSources
-        if (sources.isEmpty()) return
+        if (sources.isEmpty() || !hasAnyAvailableSource(sources)) return
         synchronized(deck) {
             if (initialFetchTriggered) return
             initialFetchTriggered = true
@@ -142,12 +143,12 @@ class AutoplayManager(
             // or hammering refetches while all sources are cooled down.
             var selected: TrackInfo? = null
             val initialSize = deck.size
-            repeat(initialSize) {
+            for (i in 0 until initialSize) {
                 val candidate = deck.removeFirst()
                 val sourceId = candidate.sourceId
                 if (sourceId == null || !SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
                     selected = candidate
-                    return@repeat
+                    break
                 }
                 deck.addLast(candidate)
             }
@@ -187,17 +188,24 @@ class AutoplayManager(
 
     private fun triggerRefetch(sources: List<MusicSource>, bypassThrottle: Boolean = false) {
         if (closed) return
-        if (refetchInProgress) return
         if (!hasAnyAvailableSource(sources)) return
         if (!bypassThrottle && isRefetchThrottled()) return
-        refetchInProgress = true
-        scope.launch(Dispatchers.IO) { refetch(sources) }
+        if (!refetchInProgress.compareAndSet(false, true)) return
+        try {
+            val job = scope.launch(Dispatchers.IO) { refetch(sources) }
+            if (job.isCancelled) {
+                refetchInProgress.set(false)
+            }
+        } catch (t: Throwable) {
+            refetchInProgress.set(false)
+            throw t
+        }
     }
 
     /** Fetches autoplay tracks from all [sources], shuffles them, and replaces the deck. */
     private suspend fun refetch(sources: List<MusicSource>) {
         if (closed) {
-            refetchInProgress = false
+            refetchInProgress.set(false)
             return
         }
         var collectedAny = false
@@ -250,7 +258,7 @@ class AutoplayManager(
             }
 
             synchronized(deck) {
-                if (collected.isNotEmpty()) {
+                if (!closed && collected.isNotEmpty()) {
                     deck.clear()
                     deck.addAll(collected)
                 }
@@ -262,7 +270,7 @@ class AutoplayManager(
             logger.error("AutoplayManager: refetch failed: {}", e.message, e)
         } finally {
             lastRefetchCompletedAtNanos = System.nanoTime()
-            refetchInProgress = false
+            refetchInProgress.set(false)
         }
         if (collectedAny && !closed) {
             onTracksAvailableCallback?.invoke()

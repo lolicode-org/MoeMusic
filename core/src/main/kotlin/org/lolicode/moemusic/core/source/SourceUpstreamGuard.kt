@@ -64,7 +64,7 @@ internal object SourceUpstreamGuard {
         nowNanos: Long = clockNanos(),
     ): Boolean {
         val state = breakers[BreakerKey(sourceId, bucket)] ?: return false
-        return nowNanos < state.openUntilNanos
+        return state.openUntilNanos - nowNanos > 0L
     }
 
     fun remainingCooldownMs(
@@ -95,7 +95,7 @@ internal object SourceUpstreamGuard {
         var newConsecutive = 0
 
         breakers.compute(key) { _, existing ->
-            if (existing != null && nowNanos < existing.openUntilNanos) {
+            if (existing != null && existing.openUntilNanos - nowNanos > 0L) {
                 appliedCooldownMs = ((existing.openUntilNanos - nowNanos) + 999_999L) / 1_000_000L
                 newConsecutive = existing.consecutiveRateLimits
                 return@compute existing
