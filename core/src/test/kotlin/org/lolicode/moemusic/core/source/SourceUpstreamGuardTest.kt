@@ -1,12 +1,12 @@
 package org.lolicode.moemusic.core.source
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import java.util.concurrent.atomic.AtomicInteger
@@ -79,10 +79,14 @@ class SourceUpstreamGuardTest {
         val singleflight = Singleflight<String, String>()
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
+        val enteredCallers = AtomicInteger(0)
         val executions = AtomicInteger(0)
 
+        // Use runBlocking's deterministic single-threaded event loop so all followers deterministically
+        // attach to the leader's in-flight deferred before `release` completes (even on 2-core CI runners).
         val jobs = (1..5).map {
-            async(Dispatchers.Default) {
+            async {
+                enteredCallers.incrementAndGet()
                 singleflight.execute("same-key") {
                     executions.incrementAndGet()
                     started.complete(Unit)
@@ -92,6 +96,11 @@ class SourceUpstreamGuardTest {
             }
         }
         started.await()
+        while (enteredCallers.get() < 5) {
+            yield()
+        }
+        yield()
+        assertEquals(1, executions.get())
         release.complete(Unit)
 
         val results = jobs.awaitAll()
@@ -104,9 +113,10 @@ class SourceUpstreamGuardTest {
         val singleflight = Singleflight<String, String>()
         val leaderStarted = CompletableDeferred<Unit>()
         val leaderGate = CompletableDeferred<Unit>()
+        val followerEntered = CompletableDeferred<Unit>()
         val executions = AtomicInteger(0)
 
-        val leader = launch(Dispatchers.Default) {
+        val leader = launch {
             singleflight.execute("handover") {
                 executions.incrementAndGet()
                 leaderStarted.complete(Unit)
@@ -116,12 +126,15 @@ class SourceUpstreamGuardTest {
         }
         leaderStarted.await()
 
-        val follower = async(Dispatchers.Default) {
+        val follower = async {
+            followerEntered.complete(Unit)
             singleflight.execute("handover") {
                 executions.incrementAndGet()
                 "from-follower"
             }
         }
+        followerEntered.await()
+        yield()
         // Cancel leader while follower is awaiting it; follower should retry and execute.
         leader.cancelAndJoin()
 

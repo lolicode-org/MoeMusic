@@ -1,10 +1,10 @@
 package org.lolicode.moemusic.core.source
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.lolicode.moemusic.api.*
 import org.lolicode.moemusic.api.event.OnSearchCompleted
 import org.lolicode.moemusic.api.model.*
@@ -426,12 +426,21 @@ class SearchServiceImplTest {
         }
 
         val service = SearchServiceImpl(listOf(source))
+        val enteredCallers = AtomicInteger(0)
+        // Use runBlocking's single-threaded event loop so all 4 callers attach to the same
+        // singleflight entry before `release` completes, avoiding low-core CI scheduler races.
         val jobs = (1..4).map {
-            async(Dispatchers.Default) {
+            async {
+                enteredCallers.incrementAndGet()
                 service.searchWithOutcome(SearchQuery(query = "same", sourceId = source.id, limit = 10, offset = 0))
             }
         }
         entered.await()
+        while (enteredCallers.get() < 4) {
+            yield()
+        }
+        yield()
+        assertEquals(1, calls.get())
         release.complete(Unit)
 
         val outcomes = jobs.awaitAll()
