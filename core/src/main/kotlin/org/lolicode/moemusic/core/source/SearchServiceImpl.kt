@@ -171,7 +171,7 @@ class SearchServiceImpl(
             // with bypass-privilege awareness. Do not annotate here.
         val reportedTotal = searchResult.total.coerceAtLeast(0)
         val total = if (page.isEmpty()) reportedTotal else maxOf(reportedTotal, effectiveOffset + page.size)
-        val hasMore = effectiveOffset + page.size < total
+        val hasMore = page.isNotEmpty() && effectiveOffset + page.size < total
         return complete(
             effectiveQuery,
             entries = page,

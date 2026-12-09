@@ -347,6 +347,34 @@ class SearchServiceImplTest {
     }
 
     @Test
+    fun `empty page forces hasMore false even when reported total exceeds offset`() = runBlocking {
+        ModConfigManager.save(MoeMusicConfig())
+        val source = object : MusicSource, SearchableMusicSource {
+            override val id: String = "alpha"
+
+            override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): UserResult<SearchResult> =
+                UserResult.Success(
+                    SearchResult(
+                        entries = emptyList(),
+                        sourceId = id,
+                        total = 1000,
+                    ) {
+                        hasMore = false
+                    }
+                )
+
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+        }
+
+        val outcome = SearchServiceImpl(listOf(source)).searchWithOutcome(
+            SearchQuery(query = "test", sourceId = source.id, limit = 20, offset = 200)
+        )
+
+        assertTrue(outcome.entries.isEmpty())
+        assertFalse(outcome.hasMore, "empty search page must never claim hasMore=true")
+    }
+
+    @Test
     fun `search rate limit opens search circuit breaker without opening playback bucket`() = runBlocking {
         val calls = AtomicInteger(0)
         val source = object : MusicSource, SearchableMusicSource {
