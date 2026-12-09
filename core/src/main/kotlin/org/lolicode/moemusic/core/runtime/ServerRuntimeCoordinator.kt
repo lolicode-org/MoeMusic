@@ -229,6 +229,9 @@ object ServerRuntimeCoordinator {
         SourceUpstreamGuard.clear()
         val builtinSections = applyReloadableServerConfig(refreshAutoplayIfNeeded = false)
         refreshAutoplayRuntime()
+        if (::playbackAudienceLeaseCoordinator.isInitialized && playbackAudienceLeaseCoordinator.hasAudience()) {
+            playbackController.startNextIfStopped()
+        }
         return pluginReloadReport(builtinSections, pluginReport)
     }
 
@@ -269,7 +272,7 @@ object ServerRuntimeCoordinator {
                 playbackAudienceLeaseCoordinator.hasAudience()
             ) {
                 if (::autoplayManager.isInitialized) {
-                    autoplayManager.ensureInitialFetchTriggered()
+                    autoplayManager.onSourceConfigChanged()
                 }
                 if (::playbackController.isInitialized) {
                     playbackController.startNextIfStopped()

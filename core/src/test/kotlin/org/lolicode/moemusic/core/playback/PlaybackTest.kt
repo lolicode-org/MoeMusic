@@ -17,6 +17,7 @@ import org.lolicode.moemusic.core.config.MediaPolicyConfig
 import org.lolicode.moemusic.core.config.ModConfigManager
 import org.lolicode.moemusic.core.config.MoeMusicConfig
 import org.lolicode.moemusic.core.event.EventBusImpl
+import org.lolicode.moemusic.core.playback.audience.PlaybackAudienceLeaseCoordinator
 import org.lolicode.moemusic.core.playback.autoplay.AutoplayManager
 import org.lolicode.moemusic.core.source.SourceOperationBucket
 import org.lolicode.moemusic.core.source.SourceUpstreamGuard
@@ -2813,5 +2814,66 @@ class ServerPlaybackControllerTest {
             allowRefreshFail.countDown()
             PluginManager.musicSources -= source
         }
+    }
+
+    @Test
+    fun `requeueing a second rate-limited source preserves relative FIFO order behind earlier deferred source`() {
+        val sourceA = "fifo-limited-a"
+        val sourceB = "fifo-limited-b"
+        val srcB = object : MusicSource {
+            override val id: String = sourceB
+            override val supportsDeferredMetadataRefresh: Boolean = false
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                throw SourceRateLimitException()
+            }
+        }
+        PluginManager.musicSources += srcB
+        SourceUpstreamGuard.recordRateLimit(sourceA, SourceOperationBucket.PLAYBACK)
+        try {
+            val queue = TrackQueue()
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "a-1"; sourceId = sourceA })
+            queue.enqueueUser(SAMPLE_TRACK.copy { id = "b-1"; sourceId = sourceB })
+            val ctrl = ServerPlaybackController(
+                channel = CapturingChannel(),
+                queue = queue,
+                eventBus = EventBusImpl(),
+                hasAudience = { false },
+            )
+
+            ctrl.startNextIfStopped()
+            assertTrue(awaitCondition(timeoutMs = 1_500) { SourceUpstreamGuard.isOpen(sourceB, SourceOperationBucket.PLAYBACK) && !ctrl.isSkipInFlight })
+            assertEquals(
+                listOf("a-1", "b-1"),
+                queue.userQueueSnapshot().map { it.id },
+                "requeuing b-1 after skipping cooled a-1 must preserve original [a-1, b-1] FIFO order",
+            )
+        } finally {
+            PluginManager.musicSources -= srcB
+        }
+    }
+
+    @Test
+    fun `PlaybackAudienceLeaseCoordinator reconciles concurrent release and acquire without mis-pausing`() {
+        val (ctrl, _) = freshController()
+        ctrl.play(SAMPLE_TRACK, RESOLVED_PLAYBACK)
+        val coordinator = PlaybackAudienceLeaseCoordinator(ctrl)
+        coordinator.beginSession()
+
+        val lease1 = coordinator.acquire("client-1")
+        val lease2 = coordinator.acquire("client-2")
+        lease1.release()
+        assertTrue(ctrl.currentContext?.state is PlaybackState.Playing)
+        assertTrue(coordinator.hasAudience())
+
+        lease2.release()
+        assertTrue(ctrl.currentContext?.state is PlaybackState.Paused)
+        assertTrue(ctrl.isAutoPaused)
+        val lease3 = coordinator.acquire("client-3")
+        assertTrue(ctrl.currentContext?.state is PlaybackState.Playing)
+        assertFalse(ctrl.isAutoPaused)
+
+        coordinator.clearSession()
+        lease3.release()
+        assertFalse(coordinator.hasAudience())
     }
 }

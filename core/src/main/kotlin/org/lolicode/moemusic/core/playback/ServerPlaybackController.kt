@@ -1,5 +1,6 @@
 package org.lolicode.moemusic.core.playback
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -119,9 +120,11 @@ class ServerPlaybackController internal constructor(
     private val pendingPublications = ArrayDeque<() -> Unit>()
 
     private var advanceJob: Job? = null
+    private var advanceSelectionJob: Job? = null
     private var autoResumeJob: Job? = null
     private var autoResumeGeneration: Long = 0L
     private var recoveryJob: Job? = null
+    private var recoveryGeneration: Long = 0L
     private var refreshDeadline: RefreshDeadline = RefreshDeadline.None
 
     /** True when playback was paused automatically because all clients disconnected. */
@@ -277,25 +280,11 @@ class ServerPlaybackController internal constructor(
             advancingGeneration = gen
             gen
         }
-        scope.launch {
-            var started = false
-            try {
-                started = startNextPlayableTrack(
-                    stopWhenExhausted = false,
-                    generation = generation,
-                    requireAutoStartPermission = true,
-                )
-            } finally {
-                synchronized(stateLock) {
-                    if (advancingGeneration == generation) {
-                        advancingGeneration = null
-                    }
-                }
-            }
-            if (!started) {
-                scheduleRecoveryIfNeeded()
-            }
-        }
+        launchAdvanceSelection(
+            stopWhenExhausted = false,
+            generation = generation,
+            requireAutoStartPermission = true,
+        )
     }
 
     /**
@@ -610,13 +599,25 @@ class ServerPlaybackController internal constructor(
             advancingGeneration = gen
             gen
         }
-        scope.launch {
+        launchAdvanceSelection(
+            stopWhenExhausted = true,
+            generation = generation,
+            requireAutoStartPermission = false,
+        )
+    }
+
+    private fun launchAdvanceSelection(
+        stopWhenExhausted: Boolean,
+        generation: Long,
+        requireAutoStartPermission: Boolean,
+    ) {
+        val job = scope.launch {
             var started = false
             try {
                 started = startNextPlayableTrack(
-                    stopWhenExhausted = true,
+                    stopWhenExhausted = stopWhenExhausted,
                     generation = generation,
-                    requireAutoStartPermission = false,
+                    requireAutoStartPermission = requireAutoStartPermission,
                 )
             } finally {
                 synchronized(stateLock) {
@@ -627,6 +628,11 @@ class ServerPlaybackController internal constructor(
             }
             if (!started) {
                 scheduleRecoveryIfNeeded()
+            }
+        }
+        synchronized(stateLock) {
+            if (advancingGeneration == generation) {
+                advanceSelectionJob = job
             }
         }
     }
@@ -703,6 +709,7 @@ class ServerPlaybackController internal constructor(
     internal fun cancelBackgroundJobs() {
         synchronized(stateLock) {
             cancelAdvanceJobLocked()
+            cancelAdvanceSelectionJobLocked()
             cancelPendingAutoResumeLocked()
             cancelRecoveryJobLocked()
         }
@@ -747,13 +754,18 @@ class ServerPlaybackController internal constructor(
                 return
             }
             cancelRecoveryJobLocked()
+            val generation = recoveryGeneration
             logger.debug("Scheduling playback cooldown recovery in {}ms.", effectiveDelayMs)
             recoveryJob = scope.launch {
                 delay(effectiveDelayMs.milliseconds)
-                synchronized(stateLock) {
+                val shouldTrigger = synchronized(stateLock) {
+                    if (recoveryGeneration != generation) {
+                        return@synchronized false
+                    }
                     recoveryJob = null
+                    hasAudience()
                 }
-                if (hasAudience()) {
+                if (shouldTrigger) {
                     startNextIfStopped()
                 }
             }
@@ -806,6 +818,7 @@ class ServerPlaybackController internal constructor(
         enqueuedBy: UUID?,
         clearAdvancingGeneration: Long? = null,
         clearInFlight: Boolean = false,
+        canCommitLocked: (() -> Boolean)? = null,
     ): PlayInternalResult {
         if (!track.isAvailable) {
             val reason = track.unavailabilityMessage()
@@ -847,7 +860,12 @@ class ServerPlaybackController internal constructor(
             reason = PlaybackSnapshotPushReason.PLAYBACK_SNAPSHOT_PUSH_REASON_NEW_TRACK,
         ).encode()
 
+        var committed = false
         commitAndPublish {
+            if (canCommitLocked != null && !canCommitLocked()) {
+                return@commitAndPublish null
+            }
+            committed = true
             cancelPendingAutoResumeLocked()
             cancelAdvanceJobLocked()
             cancelRecoveryJobLocked()
@@ -856,6 +874,7 @@ class ServerPlaybackController internal constructor(
             startGeneration += 1
             if (clearAdvancingGeneration != null && advancingGeneration == clearAdvancingGeneration) {
                 advancingGeneration = null
+                advanceSelectionJob = null
             }
             if (clearInFlight) {
                 inFlightNextTrack = null
@@ -875,6 +894,9 @@ class ServerPlaybackController internal constructor(
                     )
                 )
             }
+        }
+        if (!committed) {
+            return PlayInternalResult.Aborted
         }
         logger.info(
             "Playback started: source={} id={} title='{}' autoplay={} durationMs={}",
@@ -1127,7 +1149,7 @@ class ServerPlaybackController internal constructor(
                 enqueuedBy = requesterId,
             )
         ) {
-            PlayInternalResult.Started -> Unit
+            PlayInternalResult.Started, PlayInternalResult.Aborted -> Unit
             is PlayInternalResult.Failed -> throw UserFacingException(playResult.reason)
         }
         return TrackAddResult.PLAYING_NOW
@@ -1190,16 +1212,28 @@ class ServerPlaybackController internal constructor(
                         return@repeat
                     }
                 }
+            } catch (e: CancellationException) {
+                synchronized(stateLock) {
+                    if (inFlightNextTrack === next) {
+                        inFlightNextTrack = null
+                    }
+                }
+                requeueIfUserTrack(next)
+                throw e
             } catch (t: Throwable) {
                 synchronized(stateLock) {
-                    inFlightNextTrack = null
+                    if (inFlightNextTrack === next) {
+                        inFlightNextTrack = null
+                    }
                 }
                 throw t
             }
 
             if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) {
                 synchronized(stateLock) {
-                    inFlightNextTrack = null
+                    if (inFlightNextTrack === next) {
+                        inFlightNextTrack = null
+                    }
                 }
                 requeueIfUserTrack(next)
                 return false
@@ -1214,6 +1248,9 @@ class ServerPlaybackController internal constructor(
                     enqueuedBy = if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) next.enqueuedBy else null,
                     clearAdvancingGeneration = generation,
                     clearInFlight = true,
+                    canCommitLocked = {
+                        canContinueStartLocked(generation, requireAutoStartPermission, startingFromStopped)
+                    },
                 )
             } finally {
                 synchronized(stateLock) {
@@ -1224,6 +1261,10 @@ class ServerPlaybackController internal constructor(
             }
             when (playResult) {
                 PlayInternalResult.Started -> return true
+                PlayInternalResult.Aborted -> {
+                    requeueIfUserTrack(next)
+                    return false
+                }
                 is PlayInternalResult.Failed -> notifyUserQueueTrackSkipped(next, playResult.reason)
             }
         }
@@ -1241,7 +1282,7 @@ class ServerPlaybackController internal constructor(
             if (manual) {
                 autoStartPolicy = AutoStartPolicy.BLOCKED_BY_MANUAL_STOP
                 startGeneration += 1
-                advancingGeneration = null
+                cancelAdvanceSelectionJobLocked()
             } else {
                 autoStartPolicy = AutoStartPolicy.ALLOWED
             }
@@ -1350,10 +1391,17 @@ class ServerPlaybackController internal constructor(
         requireAutoStartPermission: Boolean,
         startingFromStopped: Boolean,
     ): Boolean = synchronized(stateLock) {
+        canContinueStartLocked(generation, requireAutoStartPermission, startingFromStopped)
+    }
+
+    private fun canContinueStartLocked(
+        generation: Long,
+        requireAutoStartPermission: Boolean,
+        startingFromStopped: Boolean,
+    ): Boolean =
         startGeneration == generation &&
             (!requireAutoStartPermission || autoStartPolicy == AutoStartPolicy.ALLOWED) &&
             (!startingFromStopped || currentContext == null)
-    }
 
     private fun requeueIfUserTrack(next: TrackQueue.NextTrack) {
         if (next.source != TrackQueue.NextTrack.Source.USER_QUEUE) return
@@ -1363,7 +1411,7 @@ class ServerPlaybackController internal constructor(
         } else if (queue.containsUserTrack(next.track)) {
             return
         }
-        queue.requeueUserFront(next.track, next.enqueuedBy)
+        queue.requeueUserAt(next.track, next.enqueuedBy, next.originalUserQueueIndex)
     }
 
     private fun ensureTrackAvailable(track: TrackInfo) {
@@ -1415,6 +1463,12 @@ class ServerPlaybackController internal constructor(
         advanceJob = null
     }
 
+    private fun cancelAdvanceSelectionJobLocked() {
+        advanceSelectionJob?.cancel()
+        advanceSelectionJob = null
+        advancingGeneration = null
+    }
+
     private fun cancelPendingAutoResumeLocked() {
         autoResumeGeneration += 1
         autoResumeJob?.cancel()
@@ -1422,6 +1476,7 @@ class ServerPlaybackController internal constructor(
     }
 
     private fun cancelRecoveryJobLocked() {
+        recoveryGeneration += 1
         recoveryJob?.cancel()
         recoveryJob = null
     }
@@ -1486,6 +1541,8 @@ class ServerPlaybackController internal constructor(
 
     private sealed interface PlayInternalResult {
         data object Started : PlayInternalResult
+
+        data object Aborted : PlayInternalResult
 
         data class Failed(
             val reason: LocalizedText,

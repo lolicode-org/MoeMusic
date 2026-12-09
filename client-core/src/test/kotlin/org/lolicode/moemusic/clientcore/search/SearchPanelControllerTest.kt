@@ -339,6 +339,106 @@ class SearchPanelControllerTest {
     }
 
     @Test
+    fun `beginRemoteSearch clears previous entries so failed page 0 cannot splice across queries`() {
+        val panel = SearchPanelController(pageSize = 20, prefetchThreshold = 2)
+        val appleReq = panel.beginRemoteSearch("apple", "bili")
+        panel.markRequestDispatched(appleReq, 1L)
+        panel.onRemoteSearchResponse(
+            requestId = 1L,
+            query = "apple",
+            sourceId = "bili",
+            entries = (1..20).map { entry("apple-$it") },
+            offset = 0,
+            reportedTotal = 100,
+            hasMore = true,
+            failure = null,
+            visibleRows = 5,
+            canSearch = true,
+            selectedSourceId = "bili",
+            filter = { it },
+        )
+        assertEquals(20, panel.rawEntries.size)
+
+        // Start searching "banana", then fail dispatch / fail page 0.
+        val bananaReq = panel.beginRemoteSearch("banana", "bili")
+        assertEquals(emptyList(), panel.rawEntries)
+        assertEquals(emptyList(), panel.visibleEntries)
+        assertFalse(panel.hasMore)
+        panel.markRequestDispatched(bananaReq, null)
+
+        // Scrolling after failed search must NOT fetch offset=20 of "banana" onto old "apple" entries.
+        assertNull(panel.scrollTo(20, visibleRows = 5, fromDrag = false, canSearch = true, selectedSourceId = "bili"))
+        assertNull(panel.maybeLoadMore(visibleRows = 5, canSearch = true, selectedSourceId = "bili"))
+    }
+
+    @Test
+    fun `drag latch blocks chained remote prefetch inside onRemoteSearchResponse while drag is active`() {
+        val panel = SearchPanelController(pageSize = 20, prefetchThreshold = 2)
+        val req0 = panel.beginRemoteSearch("filtered", "bili")
+        panel.markRequestDispatched(req0, 1L)
+        panel.onRemoteSearchResponse(
+            requestId = 1L,
+            query = "filtered",
+            sourceId = "bili",
+            entries = (1..20).map { entry("p0-$it") },
+            offset = 0,
+            reportedTotal = 100,
+            hasMore = true,
+            failure = null,
+            visibleRows = 5,
+            canSearch = true,
+            selectedSourceId = "bili",
+            filter = { list -> list.take(6) },
+        )
+
+        panel.onDragStarted()
+        val dragCmd = assertIs<SearchPageCommand.FetchRemoteSearch>(
+            panel.scrollTo(40, visibleRows = 5, fromDrag = true, canSearch = true, selectedSourceId = "bili")
+        )
+        panel.markRequestDispatched(dragCmd, 2L)
+
+        // Page 1 returns 20 raw rows but only 1 passes filter (still within prefetch threshold):
+        // because drag is still active and latched, response must NOT chain page 2 automatically.
+        val out = panel.onRemoteSearchResponse(
+            requestId = 2L,
+            query = "filtered",
+            sourceId = "bili",
+            entries = (1..20).map { entry("p1-$it") },
+            offset = 20,
+            reportedTotal = 100,
+            hasMore = true,
+            failure = null,
+            visibleRows = 5,
+            canSearch = true,
+            selectedSourceId = "bili",
+            filter = { list -> list.filter { it.selectionId.endsWith("-1") } },
+        )
+        assertTrue(out.accepted)
+        assertNull(out.nextCommand, "active drag latch must prevent chained remote prefetch on response")
+    }
+
+    @Test
+    fun `failed selection page dispatch clears deferredScrollOffset`() {
+        val panel = SearchPanelController(pageSize = 20, prefetchThreshold = 2)
+        panel.openSelectionChoices(
+            sessionId = "sess-fail",
+            entries = (1..20).map { entry("s-$it") },
+            offset = 0,
+            reportedTotal = 60,
+            hasMore = true,
+            visibleRows = 5,
+            filter = { it },
+        )
+        val cmd = assertIs<SearchPageCommand.FetchSelectionPage>(
+            panel.scrollTo(45, visibleRows = 5, fromDrag = true, canSearch = false, selectedSourceId = null)
+        )
+        assertEquals(45, (panel.mode as SearchPanelMode.SelectionSession).deferredScrollOffset)
+        panel.markRequestDispatched(cmd, null)
+        assertFalse(panel.loading)
+        assertNull((panel.mode as SearchPanelMode.SelectionSession).deferredScrollOffset)
+    }
+
+    @Test
     fun `RemoteSearchPaging shouldPrefetch supports both viewport and focus index`() {
         // Focus-driven (Terminal): 10 visible items, threshold 6, selected index 4 -> 4 >= 10 - 6 -> prefetch!
         assertTrue(

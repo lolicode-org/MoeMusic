@@ -93,7 +93,6 @@ class AutoplayManager(
         if (closed) return
         if (!config.enabled) {
             queue.autoplaySupplier = null
-            queue.hasAvailableAutoplaySource = null
             queue.nextAutoplayRetryDelayMs = null
             onTracksAvailableCallback = null
             onRefetchEmptyCallback = null
@@ -109,7 +108,6 @@ class AutoplayManager(
         onTracksAvailableCallback = onTracksAvailable
         onRefetchEmptyCallback = onRefetchEmpty
         queue.autoplaySupplier = { nextAutoplayTrack(snapshot) }
-        queue.hasAvailableAutoplaySource = { hasAvailableAutoplaySource() }
         queue.nextAutoplayRetryDelayMs = { nextRetryDelayMs() }
         if (!deferInitialFetch) {
             ensureInitialFetchTriggered()
@@ -200,9 +198,26 @@ class AutoplayManager(
         }
     }
 
-    internal fun hasAvailableAutoplaySource(): Boolean {
-        if (closed || !config.enabled) return false
-        return hasAnyAvailableSource(configuredSources)
+    /**
+     * Triggers an immediate refetch when a live plugin config change fixes or enables an autoplay
+     * source while the deck is empty (resetting any prior empty-refetch backoff).
+     */
+    internal fun onSourceConfigChanged() {
+        if (closed || !config.enabled) return
+        val sources = configuredSources
+        if (sources.isEmpty() || !hasAnyAvailableSource(sources)) return
+        val shouldFetch = synchronized(deck) {
+            if (deck.isNotEmpty()) {
+                false
+            } else {
+                initialFetchTriggered = true
+                true
+            }
+        }
+        if (!shouldFetch) return
+        consecutiveEmptyRefetches = 0
+        lastRefetchCompletedAtNanos = 0L
+        triggerRefetch(sources, bypassThrottle = true)
     }
 
     /**

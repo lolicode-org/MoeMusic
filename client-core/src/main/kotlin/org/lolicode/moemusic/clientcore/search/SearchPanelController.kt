@@ -197,7 +197,13 @@ class SearchPanelController(
      */
     fun beginRemoteSearch(query: String, sourceId: String): SearchPageCommand.FetchRemoteSearch {
         mode = SearchPanelMode.RemoteSearch(query = query, sourceId = sourceId)
+        rawEntries = emptyList()
+        visibleEntries = emptyList()
+        total = -1
+        hasMore = false
         scrollOffset = 0
+        loading = false
+        pendingSearchRequestId = null
         pendingSelectionPageRequestId = null
         return SearchPageCommand.FetchRemoteSearch(
             query = query,
@@ -233,6 +239,7 @@ class SearchPanelController(
                 } else {
                     loading = false
                     pendingSelectionPageRequestId = null
+                    clearDeferredScrollOffset()
                 }
             }
         }
@@ -418,14 +425,15 @@ class SearchPanelController(
             pageEntryCount = entries.size,
             addedVisibleRows = addedVisibleRows,
         )
+        val dragLatched = previousRemote?.dragRequestedRemotePage ?: false
         mode = SearchPanelMode.RemoteSearch(
             query = query,
             sourceId = effectiveSourceId,
             consecutiveEmptyFilterRefills = nextStreak,
-            dragRequestedRemotePage = previousRemote?.dragRequestedRemotePage ?: false,
+            dragRequestedRemotePage = dragLatched,
         )
 
-        val nextCommand = if (entries.isNotEmpty()) {
+        val nextCommand = if (entries.isNotEmpty() && !dragLatched) {
             maybeLoadMore(
                 visibleRows = visibleRows,
                 canSearch = canSearch,

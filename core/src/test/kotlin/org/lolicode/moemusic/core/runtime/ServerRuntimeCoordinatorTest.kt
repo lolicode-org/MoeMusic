@@ -8,6 +8,7 @@ import kotlinx.serialization.Serializable
 import org.lolicode.moemusic.api.MoeMusicApi
 import org.lolicode.moemusic.api.MoeMusicUser
 import org.lolicode.moemusic.api.MusicSource
+import org.lolicode.moemusic.api.SourceRateLimitException
 import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.event.OnContentFilterRulesApplied
 import org.lolicode.moemusic.api.model.*
@@ -325,6 +326,60 @@ class ServerRuntimeCoordinatorTest {
                 fetchCalls.get(),
                 "reloadServerConfigFromDisk must fetch once on the rebuilt AutoplayManager, not twice",
             )
+        } finally {
+            configDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `reloadServerConfigFromDisk wakes deferred user tracks immediately after clearing breakers`() {
+        val configDir = Files.createTempDirectory("moemusic-runtime-reload-wake-user-queue-test")
+        val failFirst = AtomicBoolean(true)
+        val plugin = object : Plugin {
+            override val id: String = "reload-wake-plugin"
+            override val version: String = "1.0.0"
+            override val supportedApiVersions: String = "*"
+
+            override fun onServerRuntimeLoad(ctx: ServerRuntimeContext) {
+                ctx.registerMusicSource(object : MusicSource {
+                    override val id: String = "reload-wake-source"
+                    override val supportsDeferredMetadataRefresh: Boolean = false
+                    override val supportsAutoplay: Boolean = false
+                    override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                        if (failFirst.get()) {
+                            throw SourceRateLimitException()
+                        }
+                        return PlaybackResolution(PlaybackResource("https://cdn.example.com/${track.id}.mp3"))
+                    }
+                })
+            }
+        }
+        try {
+            MoeMusicApi.registerPlugin(plugin)
+            ServerRuntimeCoordinator.serverInit(
+                channel = NoopNetworkChannel,
+                configDir = configDir,
+                pluginServicesFactory = { _, _, _ -> testPluginServices },
+            )
+            ServerRuntimeCoordinator.ensureNativeAudienceLease()
+            val ctrl = ServerRuntimeCoordinator.playbackController
+            ctrl.enqueueAndPlay(TrackInfo("deferred-1", "Deferred 1", emptyList(), 60_000L) { sourceId = "reload-wake-source" })
+
+            val rlDeadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < rlDeadline && !SourceUpstreamGuard.isOpen("reload-wake-source", SourceOperationBucket.PLAYBACK)) {
+                Thread.sleep(10)
+            }
+            assertTrue(SourceUpstreamGuard.isOpen("reload-wake-source", SourceOperationBucket.PLAYBACK))
+            assertNull(ctrl.currentContext)
+
+            // Fix upstream and run disk reload -> breaker clears and deferred user track starts immediately.
+            failFirst.set(false)
+            ServerRuntimeCoordinator.reloadServerConfigFromDisk()
+            val wakeDeadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < wakeDeadline && ctrl.currentContext?.track?.id != "deferred-1") {
+                Thread.sleep(10)
+            }
+            assertEquals("deferred-1", ctrl.currentContext?.track?.id)
         } finally {
             configDir.toFile().deleteRecursively()
         }

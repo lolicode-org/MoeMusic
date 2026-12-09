@@ -24,6 +24,7 @@ class TrackQueue {
         val track: TrackInfo,
         val source: Source,
         val enqueuedBy: UUID? = null,
+        val originalUserQueueIndex: Int = 0,
     ) {
         enum class Source {
             USER_QUEUE,
@@ -59,13 +60,6 @@ class TrackQueue {
     var autoplaySupplier: (() -> TrackInfo?)? = null
 
     /**
-     * Optional capability probe installed by [org.lolicode.moemusic.core.playback.autoplay.AutoplayManager]
-     * reporting whether at least one autoplay-capable source is outside rate-limit cooldown.
-     */
-    @Volatile
-    internal var hasAvailableAutoplaySource: (() -> Boolean)? = null
-
-    /**
      * Optional probe installed by [org.lolicode.moemusic.core.playback.autoplay.AutoplayManager]
      * reporting the shortest delay (in ms) until an autoplay retry/refetch can be attempted,
      * or `null` when autoplay is disabled, currently refetching, or has no autoplay-capable sources.
@@ -84,10 +78,19 @@ class TrackQueue {
 
     /** Reinsert a previously dequeued user track at the front of the queue. */
     fun requeueUserFront(track: TrackInfo, enqueuedBy: UUID? = null) {
+        requeueUserAt(track, enqueuedBy, index = 0)
+    }
+
+    /**
+     * Reinsert a previously dequeued user track at [index] (clamped to queue bounds) to preserve
+     * relative FIFO ordering when earlier tracks from other sources were skipped in-place.
+     */
+    internal fun requeueUserAt(track: TrackInfo, enqueuedBy: UUID? = null, index: Int) {
         synchronized(queueLock) {
             val entryId = track.queueEntryId ?: UUID.randomUUID().toString()
             val stamped = if (track.queueEntryId == null) track.copy { queueEntryId = entryId } else track
-            userQueue.addFirst(QueuedTrack(stamped, enqueuedBy, entryId))
+            val targetIndex = index.coerceIn(0, userQueue.size)
+            userQueue.add(targetIndex, QueuedTrack(stamped, enqueuedBy, entryId))
         }
     }
 
@@ -134,6 +137,7 @@ class TrackQueue {
             userQueueEmpty = userQueue.isEmpty()
             if (!userQueueEmpty) {
                 val iterator = userQueue.iterator()
+                var index = 0
                 while (iterator.hasNext()) {
                     val queued = iterator.next()
                     if (canPickUserTrack(queued.track)) {
@@ -142,10 +146,12 @@ class TrackQueue {
                             track = queued.track,
                             source = NextTrack.Source.USER_QUEUE,
                             enqueuedBy = queued.enqueuedBy,
+                            originalUserQueueIndex = index,
                         )
                         onPopped?.invoke(next)
                         return next
                     }
+                    index += 1
                 }
             }
         }
