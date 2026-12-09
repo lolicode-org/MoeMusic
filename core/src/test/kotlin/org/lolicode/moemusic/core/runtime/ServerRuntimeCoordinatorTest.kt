@@ -248,6 +248,88 @@ class ServerRuntimeCoordinatorTest {
         }
     }
 
+    @Test
+    fun `single plugin config update wakes idle autoplay while disk reload does not double fetch`() {
+        @Serializable
+        data class AutoplayToggleConfig(val enabled: Boolean = false)
+
+        val configDir = Files.createTempDirectory("moemusic-runtime-plugin-autoplay-wake-test")
+        val autoplayEnabled = AtomicBoolean(false)
+        val fetchCalls = AtomicInteger(0)
+        val plugin = object : Plugin {
+            override val id: String = "autoplay-toggle-plugin"
+            override val version: String = "1.0.0"
+            override val supportedApiVersions: String = "*"
+            override val configSpec = pluginConfigSpec(::AutoplayToggleConfig) {
+                boolean("enabled", getter = AutoplayToggleConfig::enabled, updater = { cfg, v -> cfg.copy(enabled = v) })
+            }
+
+            override fun onServerRuntimeLoad(ctx: ServerRuntimeContext) {
+                ctx.registerMusicSource(object : MusicSource {
+                    override val id: String = "autoplay-toggle-source"
+                    override val supportsDeferredMetadataRefresh: Boolean = false
+                    override val supportsAutoplay: Boolean
+                        get() = autoplayEnabled.get()
+
+                    override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution =
+                        PlaybackResolution(PlaybackResource("https://cdn.example.com/${track.id}.mp3"))
+
+                    override suspend fun getAutoplayTracks(): List<TrackInfo> {
+                        fetchCalls.incrementAndGet()
+                        return if (autoplayEnabled.get()) {
+                            listOf(TrackInfo("ap-1", "Autoplay 1", emptyList(), 60_000L) { sourceId = id })
+                        } else {
+                            emptyList()
+                        }
+                    }
+                })
+                ctx.onConfigChanged(configSpec) { updated ->
+                    autoplayEnabled.set(updated.enabled)
+                }
+            }
+        }
+        try {
+            MoeMusicApi.registerPlugin(plugin)
+            ServerRuntimeCoordinator.serverInit(
+                channel = NoopNetworkChannel,
+                configDir = configDir,
+                pluginServicesFactory = { _, _, _ -> testPluginServices },
+            )
+            // First audience joins while plugin has supportsAutoplay == false -> no fetch.
+            ServerRuntimeCoordinator.ensureNativeAudienceLease()
+            Thread.sleep(100)
+            assertEquals(0, fetchCalls.get())
+
+            // Live single-plugin config update enables autoplay -> wakes idle AutoplayManager immediately.
+            PluginManager.notifyConfigChanged(plugin.id, AutoplayToggleConfig(enabled = true))
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < deadline && fetchCalls.get() < 1) {
+                Thread.sleep(10)
+            }
+            assertEquals(1, fetchCalls.get(), "live plugin config change should wake idle autoplay when audience is present")
+
+            // Disk reload refreshes AutoplayManager once without pre-fetching on the soon-to-be-closed old manager.
+            val beforeReload = fetchCalls.get()
+            Files.writeString(
+                requireNotNull(PluginManager.pluginConfigFile(plugin)),
+                "enabled = true\n",
+            )
+            ServerRuntimeCoordinator.reloadServerConfigFromDisk()
+            val reloadDeadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < reloadDeadline && fetchCalls.get() < beforeReload + 1) {
+                Thread.sleep(10)
+            }
+            Thread.sleep(120)
+            assertEquals(
+                beforeReload + 1,
+                fetchCalls.get(),
+                "reloadServerConfigFromDisk must fetch once on the rebuilt AutoplayManager, not twice",
+            )
+        } finally {
+            configDir.toFile().deleteRecursively()
+        }
+    }
+
     private val testPluginServices = ServerPluginServices(
         permissionService = AllowAllPermissionService,
         userActionService = UnusedUserActionService,

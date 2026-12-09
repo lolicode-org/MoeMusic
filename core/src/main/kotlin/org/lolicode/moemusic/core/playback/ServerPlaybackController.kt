@@ -1,65 +1,128 @@
 package org.lolicode.moemusic.core.playback
 
-import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.lolicode.moemusic.api.AlreadyQueuedException
-import org.lolicode.moemusic.api.service.IPlaybackController
 import org.lolicode.moemusic.api.LocalizedText
 import org.lolicode.moemusic.api.MoeMusicUser
-import org.lolicode.moemusic.api.service.QueueClearOutcome
-import org.lolicode.moemusic.api.service.QueueRemoveResult
 import org.lolicode.moemusic.api.TrackUnavailableException
 import org.lolicode.moemusic.api.UserFacingException
 import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.debugString
-import org.lolicode.moemusic.api.event.*
-import org.lolicode.moemusic.api.model.*
-import org.lolicode.moemusic.core.error.UserFacingErrors
+import org.lolicode.moemusic.api.event.EventBus
+import org.lolicode.moemusic.api.event.OnPlaybackPaused
+import org.lolicode.moemusic.api.event.OnPlaybackResumed
+import org.lolicode.moemusic.api.event.OnPlaybackSeeked
+import org.lolicode.moemusic.api.event.OnPlaybackStartFailed
+import org.lolicode.moemusic.api.event.OnPlaybackStarted
+import org.lolicode.moemusic.api.event.OnPlaybackStopped
+import org.lolicode.moemusic.api.event.OnQueueCleared
+import org.lolicode.moemusic.api.event.OnQueueTrackRemoved
+import org.lolicode.moemusic.api.model.ArtistInfo
+import org.lolicode.moemusic.api.model.LoudnessInfo
+import org.lolicode.moemusic.api.model.PeakInfo
+import org.lolicode.moemusic.api.model.PeakKind
+import org.lolicode.moemusic.api.model.PlaybackResource
+import org.lolicode.moemusic.api.model.PlaybackState
+import org.lolicode.moemusic.api.model.SelectionEntry
+import org.lolicode.moemusic.api.model.SelectionEntryKind
+import org.lolicode.moemusic.api.model.TrackAddMode
+import org.lolicode.moemusic.api.model.TrackAddResult
+import org.lolicode.moemusic.api.model.TrackContext
+import org.lolicode.moemusic.api.model.TrackInfo
+import org.lolicode.moemusic.api.model.UserTrackMetrics
+import org.lolicode.moemusic.api.model.copy
+import org.lolicode.moemusic.api.model.isAvailable
+import org.lolicode.moemusic.api.model.matchesQueueIdentity
+import org.lolicode.moemusic.api.model.normalizedOrNull
+import org.lolicode.moemusic.api.model.unavailabilityMessage
+import org.lolicode.moemusic.api.service.IPlaybackController
+import org.lolicode.moemusic.api.service.QueueClearOutcome
+import org.lolicode.moemusic.api.service.QueueRemoveResult
 import org.lolicode.moemusic.core.event.CoreEvents
-import org.lolicode.moemusic.core.transport.NetworkChannel
+import org.lolicode.moemusic.core.media.MediaUrlPolicyResult
 import org.lolicode.moemusic.core.protocol.PacketId
 import org.lolicode.moemusic.core.protocol.PacketIds
-import org.lolicode.moemusic.core.protocol.proto.*
-import org.lolicode.moemusic.core.plugin.PluginManager
-import org.lolicode.moemusic.core.media.MediaUrlAccessPolicy
-import org.lolicode.moemusic.core.media.MediaPolicyProfiles
-import org.lolicode.moemusic.core.media.MediaUrlPolicy
-import org.lolicode.moemusic.core.media.MediaUrlPolicyResult
-import org.lolicode.moemusic.core.source.Singleflight
+import org.lolicode.moemusic.core.protocol.proto.ArtistInfoProto
+import org.lolicode.moemusic.core.protocol.proto.LoudnessInfoProto
+import org.lolicode.moemusic.core.protocol.proto.PeakInfoProto
+import org.lolicode.moemusic.core.protocol.proto.PeakKindProto
+import org.lolicode.moemusic.core.protocol.proto.PlaybackResourceProto
+import org.lolicode.moemusic.core.protocol.proto.PlaybackSnapshot
+import org.lolicode.moemusic.core.protocol.proto.PlaybackSnapshotPush
+import org.lolicode.moemusic.core.protocol.proto.PlaybackSnapshotPushReason
+import org.lolicode.moemusic.core.protocol.proto.PlaybackStateProto
+import org.lolicode.moemusic.core.protocol.proto.SelectionEntryKindProto
+import org.lolicode.moemusic.core.protocol.proto.SelectionEntryProto
+import org.lolicode.moemusic.core.protocol.proto.StateUpdate
+import org.lolicode.moemusic.core.protocol.proto.TrackInfoProto
 import org.lolicode.moemusic.core.source.SourceOperationBucket
 import org.lolicode.moemusic.core.source.SourceUpstreamGuard
+import org.lolicode.moemusic.core.transport.NetworkChannel
 import org.slf4j.LoggerFactory
-import java.util.*
+import java.util.UUID
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Server-side playback state machine.
  *
- * All methods are intended to be called from the server thread (or synchronized externally).
- * Broadcasts proto-encoded packets via [channel] and fires `:api` events via the injected
- * [eventBus] (defaulting to the shared [CoreEvents.bus] singleton).
- *
- * @param channel    Network abstraction for broadcasting to clients.
- * @param queue      Source of the next track to play.
- * @param eventBus   Event bus; default = [CoreEvents.bus].
- * @param onUserQueueTrackSkipped Optional platform callback for localized user-queue failure notices.
- * @param onTrackSubmitted Optional platform callback fired after a user track is accepted with its final add result.
+ * Locking invariants (acyclic DAG):
+ * - [stateLock] protects all mutable playback state, scheduled jobs, and [pendingPublications].
+ * - [publishLock] serializes FIFO packet broadcasts and synchronous [EventBus] delivery outside [stateLock]
+ *   (`publishLock -> stateLock`). Re-entrant calls from [EventBus] listeners are safe.
+ * - [PlaybackResolver.refreshSerialized] holds `refreshMutex` (`refreshMutex -> stateLock`) and NEVER
+ *   acquires [publishLock] or calls [drainPublications] while `refreshMutex` is held.
+ * - [TrackQueue.nextTrackWhere] may read [PlaybackResolver.peekCached] (`queueLock -> cacheLock`).
  */
-class ServerPlaybackController(
+class ServerPlaybackController internal constructor(
     val channel: NetworkChannel,
     val queue: TrackQueue,
-    val eventBus: EventBus = CoreEvents.bus,
-    private val onUserQueueTrackSkipped: ((TrackInfo, LocalizedText?) -> Unit)? = null,
-    private val onTrackSubmitted: ((TrackInfo, TrackAddResult) -> Unit)? = null,
+    val eventBus: EventBus,
+    private val onUserQueueTrackSkipped: ((TrackInfo, LocalizedText?) -> Unit)?,
+    private val onTrackSubmitted: ((TrackInfo, TrackAddResult) -> Unit)?,
+    private val onUserQueueTrackDeferred: ((TrackInfo, LocalizedText?) -> Unit)?,
+    private val hasAudience: () -> Boolean,
+    internal val upstreamGuard: SourceUpstreamGuard,
 ) : IPlaybackController {
+    constructor(
+        channel: NetworkChannel,
+        queue: TrackQueue,
+        eventBus: EventBus = CoreEvents.bus,
+        onUserQueueTrackSkipped: ((TrackInfo, LocalizedText?) -> Unit)? = null,
+        onTrackSubmitted: ((TrackInfo, TrackAddResult) -> Unit)? = null,
+        onUserQueueTrackDeferred: ((TrackInfo, LocalizedText?) -> Unit)? = null,
+        hasAudience: () -> Boolean = { true },
+    ) : this(
+        channel = channel,
+        queue = queue,
+        eventBus = eventBus,
+        onUserQueueTrackSkipped = onUserQueueTrackSkipped,
+        onTrackSubmitted = onTrackSubmitted,
+        onUserQueueTrackDeferred = onUserQueueTrackDeferred,
+        hasAudience = hasAudience,
+        upstreamGuard = SourceUpstreamGuard.shared,
+    )
     private val logger = LoggerFactory.getLogger(ServerPlaybackController::class.java)
 
-    /** Coroutine scope for the auto-advance timer. SupervisorJob so a cancelled job doesn't kill others. */
+    /** Coroutine scope for auto-advance, async auto-resume, and cooldown recovery timers. */
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    /** Currently running auto-advance job, cancelled/rebuilt on track state changes. */
+    private val resolver = PlaybackResolver(upstreamGuard = upstreamGuard)
+
+    private val stateLock = Any()
+    private val publishLock = Any()
+    private val pendingPublications = ArrayDeque<() -> Unit>()
+
     private var advanceJob: Job? = null
+    private var autoResumeJob: Job? = null
+    private var autoResumeGeneration: Long = 0L
+    private var recoveryJob: Job? = null
+    private var refreshDeadline: RefreshDeadline = RefreshDeadline.None
 
     /** True when playback was paused automatically because all clients disconnected. */
     @Volatile
@@ -71,17 +134,14 @@ class ServerPlaybackController(
     override var currentContext: TrackContext? = null
         private set
 
-    override fun userQueueSnapshot(): List<TrackInfo> =
-        queue.userQueueSnapshot()
-
-    fun userQueueSize(): Int =
-        queue.userQueueSize()
-
     @Volatile
     private var autoStartPolicy: AutoStartPolicy = AutoStartPolicy.ALLOWED
 
     @Volatile
     private var startGeneration: Long = 0L
+
+    @Volatile
+    private var advancingGeneration: Long? = null
 
     @Volatile
     private var currentTrackSource: TrackQueue.NextTrack.Source? = null
@@ -92,47 +152,38 @@ class ServerPlaybackController(
     @Volatile
     private var inFlightNextTrack: TrackQueue.NextTrack? = null
 
-    /** Earliest monotonic time at which the current playback resource may be re-resolved again. */
-    @Volatile
-    private var currentPlaybackRefreshNotBeforeNanos: Long = 0L
-
-    @Volatile
-    private var hasPlaybackRefreshDeadline: Boolean = false
-
-    @Volatile
-    private var currentPlaybackNeverExpires: Boolean = false
-
-    @Volatile
-    private var consecutiveRefreshFailures: Int = 0
-
-    internal var playbackRefreshCooldownNanos: Long = DEFAULT_PLAYBACK_REFRESH_COOLDOWN_MS * 1_000_000L
-    internal var playbackRefreshFailureBackoffNanos: Long = DEFAULT_PLAYBACK_REFRESH_FAILURE_BACKOFF_MS * 1_000_000L
-    internal var playbackRefreshPreExpiryMarginMs: Long = DEFAULT_PRE_EXPIRY_MARGIN_MS
-    internal var epochMillisClock: () -> Long = System::currentTimeMillis
-    internal var nanoClock: () -> Long = System::nanoTime
-
-    private val playbackRefreshMutex = Mutex()
-    private val resolveSingleflight = Singleflight<PlaybackCacheKey, UserResult<PlaybackResolution>>()
-    private val playbackCacheLock = Any()
-    @Volatile
-    private var playbackCacheGeneration: Long = 0L
-    private val playbackResolutionCache =
-        object : LinkedHashMap<PlaybackCacheKey, CachedPlaybackResolution>(64, 0.75f, true) {
-            override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<PlaybackCacheKey, CachedPlaybackResolution>?,
-            ): Boolean = size > MAX_PLAYBACK_CACHE_ENTRIES
+    internal var playbackRefreshCooldownNanos: Long
+        get() = resolver.playbackRefreshCooldownNanos
+        set(value) {
+            resolver.playbackRefreshCooldownNanos = value
         }
 
-    private val playbackStateLock = Any()
-    private val publishLock = Any()
-    @Volatile
-    private var statePublishVersion: Long = 0L
-    private var autoResumeJob: Job? = null
-    private var autoResumeGeneration: Long = 0L
+    internal var playbackRefreshFailureBackoffNanos: Long
+        get() = resolver.playbackRefreshFailureBackoffNanos
+        set(value) {
+            resolver.playbackRefreshFailureBackoffNanos = value
+        }
 
-    @Volatile
-    private var advancingGeneration: Long? = null
-    private val advanceLock = Any()
+    internal var playbackRefreshPreExpiryMarginMs: Long
+        get() = resolver.playbackRefreshPreExpiryMarginMs
+        set(value) {
+            resolver.playbackRefreshPreExpiryMarginMs = value
+        }
+
+    internal var epochMillisClock: () -> Long
+        get() = resolver.epochMillisClock
+        set(value) {
+            resolver.epochMillisClock = value
+        }
+
+    internal var nanoClock: () -> Long
+        get() = resolver.nanoClock
+        set(value) {
+            resolver.nanoClock = value
+        }
+
+    internal var minRecoveryDelayMs: Long = DEFAULT_MIN_RECOVERY_DELAY_MS
+    internal var recoveryBufferMs: Long = DEFAULT_RECOVERY_BUFFER_MS
 
     override val isSkipInFlight: Boolean
         get() = advancingGeneration != null
@@ -144,26 +195,18 @@ class ServerPlaybackController(
      * platform-side features can safely key temporary per-track state to it.
      */
     val currentTrackSessionId: Long
-        get() = if (currentContext == null) 0L else startGeneration
+        get() = synchronized(stateLock) { currentTrackSessionIdLocked() }
+
+    override fun userQueueSnapshot(): List<TrackInfo> =
+        queue.userQueueSnapshot()
+
+    fun userQueueSize(): Int =
+        queue.userQueueSize()
 
     // -------------------------------------------------------------------------
     // Public API
     // -------------------------------------------------------------------------
 
-    /**
-     * Enqueue [track] in the user queue and immediately start playback if nothing is
-     * currently playing.
-     *
-     * This is the single canonical entry-point for both command-driven and packet-driven
-     * track requests — it replaces the duplicated enqueue+conditional-play logic that was
-     * previously scattered across the packet handlers and command implementations.
-     *
-     * Playback resource resolution via [org.lolicode.moemusic.api.MusicSource.resolve] is performed just-in-time in a
-     * coroutine so that URLs and required headers are always fresh at the moment playback begins.
-     *
-     * Rejects the submission when the same logical track is already pending in the user queue
-     * or is the current playing track.
-     */
     override fun enqueueAndPlay(track: TrackInfo) {
         enqueueAndPlay(track, requesterId = null)
     }
@@ -183,7 +226,12 @@ class ServerPlaybackController(
         startNextIfStopped()
     }
 
-    suspend fun submitTrack(track: TrackInfo, requesterId: UUID?, mode: TrackAddMode, allowDuplicate: Boolean = false): TrackAddResult {
+    suspend fun submitTrack(
+        track: TrackInfo,
+        requesterId: UUID?,
+        mode: TrackAddMode,
+        allowDuplicate: Boolean = false,
+    ): TrackAddResult {
         ensureTrackAvailable(track)
 
         val result = when (mode) {
@@ -194,7 +242,10 @@ class ServerPlaybackController(
 
             TrackAddMode.SKIP_AUTOPLAY -> {
                 enqueueAndPlay(track, requesterId, allowDuplicate)
-                if (currentTrackSource == TrackQueue.NextTrack.Source.AUTOPLAY) {
+                val canInterruptAutoplay = synchronized(stateLock) {
+                    currentTrackSource == TrackQueue.NextTrack.Source.AUTOPLAY
+                } && (canAttemptUserTrack(track) || queue.hasMatchingUserTrack(::canAttemptUserTrack))
+                if (canInterruptAutoplay) {
                     skip()
                     TrackAddResult.INTERRUPTING_AUTOPLAY
                 } else {
@@ -208,40 +259,41 @@ class ServerPlaybackController(
         return result
     }
 
-    fun willAutoStartIfQueued(): Boolean =
+    fun willAutoStartIfQueued(): Boolean = synchronized(stateLock) {
         currentContext == null && advancingGeneration == null && autoStartPolicy == AutoStartPolicy.ALLOWED
+    }
 
     /**
      * Start the next queued track only when nothing is currently loaded.
-     *
-     * Used both by user-submitted enqueue flows and by the Autoplay bootstrap path:
-     * the initial Autoplay fetch is asynchronous, so once tracks become available the Autoplay manager
-     * needs a safe way to ask the controller to kick playback off.
      */
     fun startNextIfStopped() {
-        if (!willAutoStartIfQueued()) return
-        val generation: Long
-        synchronized(advanceLock) {
-            if (advancingGeneration != null || currentContext != null) {
-                logger.debug("Advance already in flight or playback active, discarding redundant startNext.")
+        val generation = synchronized(stateLock) {
+            if (currentContext != null || advancingGeneration != null || autoStartPolicy != AutoStartPolicy.ALLOWED) {
+                logger.debug("Advance already in flight or playback active/blocked, discarding redundant startNext.")
                 return
             }
-            generation = startGeneration
-            advancingGeneration = generation
+            cancelRecoveryJobLocked()
+            val gen = startGeneration
+            advancingGeneration = gen
+            gen
         }
         scope.launch {
+            var started = false
             try {
-                startNextPlayableTrack(
+                started = startNextPlayableTrack(
                     stopWhenExhausted = false,
                     generation = generation,
                     requireAutoStartPermission = true,
                 )
             } finally {
-                synchronized(advanceLock) {
+                synchronized(stateLock) {
                     if (advancingGeneration == generation) {
                         advancingGeneration = null
                     }
                 }
+            }
+            if (!started) {
+                scheduleRecoveryIfNeeded()
             }
         }
     }
@@ -250,9 +302,13 @@ class ServerPlaybackController(
      * Start playing [track] with [playback].
      */
     override fun play(track: TrackInfo, playback: PlaybackResource) {
-        currentTrackSource = null
-        currentTrackEnqueuedBy = null
-        playInternal(track, playback, fromAutoplay = false)
+        playInternal(
+            track = track,
+            playback = playback,
+            fromAutoplay = false,
+            trackSource = null,
+            enqueuedBy = null,
+        )
     }
 
     override fun removeQueuedTrack(
@@ -344,19 +400,29 @@ class ServerPlaybackController(
         return QueueClearOutcome(removedCount = details.removedCount)
     }
 
-    private fun isCurrentTrackFromUser(ctx: TrackContext?, userId: UUID?, userName: String?): Boolean {
+    private fun isCurrentTrackFromUser(
+        ctx: TrackContext?,
+        source: TrackQueue.NextTrack.Source?,
+        enqueuedBy: UUID?,
+        userId: UUID?,
+        userName: String?,
+    ): Boolean {
         if (ctx == null) return false
         if (ctx.state is PlaybackState.Stopped) return false
-        if (currentTrackSource == TrackQueue.NextTrack.Source.AUTOPLAY) return false
+        if (source == TrackQueue.NextTrack.Source.AUTOPLAY) return false
         if (userId == null && userName.isNullOrBlank()) return false
 
         val trimmedName = userName?.trim()
-        return (userId != null && currentTrackEnqueuedBy == userId) ||
+        return (userId != null && enqueuedBy == userId) ||
             (!trimmedName.isNullOrEmpty() && ctx.track.submittedByUserName?.trim().equals(trimmedName, ignoreCase = true))
     }
 
-    override fun isCurrentTrackFromUser(userId: UUID?, userName: String?): Boolean =
-        isCurrentTrackFromUser(currentContext, userId, userName)
+    override fun isCurrentTrackFromUser(userId: UUID?, userName: String?): Boolean {
+        val snapshot = synchronized(stateLock) {
+            Triple(currentContext, currentTrackSource, currentTrackEnqueuedBy)
+        }
+        return isCurrentTrackFromUser(snapshot.first, snapshot.second, snapshot.third, userId, userName)
+    }
 
     override fun isCurrentTrackFromUser(user: MoeMusicUser?): Boolean =
         if (user == null) false else isCurrentTrackFromUser(user.id, user.displayName)
@@ -371,25 +437,24 @@ class ServerPlaybackController(
     }
 
     internal fun isInFlightTrackFromUser(userId: UUID?, userName: String?): Boolean =
-        isInFlightTrackFromUser(inFlightNextTrack, userId, userName)
+        isInFlightTrackFromUser(synchronized(stateLock) { inFlightNextTrack }, userId, userName)
 
     override fun currentUserTrackMetrics(userId: UUID?, userName: String?): UserTrackMetrics {
         val queueMetrics = queue.userTrackMetrics(userId, userName)
         var count = queueMetrics.count
         var totalDurationMs = queueMetrics.totalDurationMs
 
-        // Sample inFlightNextTrack before currentContext to prevent handover read-tears.
-        // Handover sequence on the advancing thread sets currentContext first, then clears
-        // inFlightNextTrack. Sampling in the opposite order guarantees that a track transitioning
-        // from in-flight to current is observed in at least one of the snapshots.
-        //
-        // Above are from Gemini. For me, I think the track advance state machine got
-        // unexpectedly messy and instead of patching on it, TODO: I may want to rewrite this some day...
-        val inFlight = inFlightNextTrack
-        val isInFlightFromUser = isInFlightTrackFromUser(inFlight, userId, userName)
+        val (inFlight, current, source, enqueuedBy) = synchronized(stateLock) {
+            TrackOwnershipSnapshot(
+                inFlight = inFlightNextTrack,
+                current = currentContext,
+                source = currentTrackSource,
+                enqueuedBy = currentTrackEnqueuedBy,
+            )
+        }
 
-        val current = currentContext
-        val isCurrentFromUser = isCurrentTrackFromUser(current, userId, userName)
+        val isInFlightFromUser = isInFlightTrackFromUser(inFlight, userId, userName)
+        val isCurrentFromUser = isCurrentTrackFromUser(current, source, enqueuedBy, userId, userName)
 
         if (inFlight != null && isInFlightFromUser) {
             val isCurrentSameAsInFlight = isCurrentFromUser &&
@@ -416,32 +481,354 @@ class ServerPlaybackController(
     override fun currentUserTrackMetrics(user: MoeMusicUser?): UserTrackMetrics =
         if (user == null) UserTrackMetrics(0, 0L) else currentUserTrackMetrics(user.id, user.displayName)
 
+    override fun pause() {
+        pause(automatic = false)
+    }
+
+    /**
+     * Automatically pause playback when no active listeners remain.
+     *
+     * Cancels any pending async auto-resume or cooldown recovery even when playback is already
+     * paused or stopped, so an idle server with zero listeners never wakes up in the background.
+     */
+    fun autoPause() {
+        pause(automatic = true)
+    }
+
+    /**
+     * Resume playback after an [autoPause]. No-op if not currently auto-paused.
+     *
+     * When the paused track's URL needs an upstream refresh, the refresh runs asynchronously on
+     * [scope] so caller threads (such as packet handlers on first client join) do not block on
+     * network I/O. If all listeners leave before the refresh completes, [autoPause] cancels the
+     * pending auto-resume while preserving [isAutoPaused].
+     */
+    fun autoResume() {
+        val shouldDrain = synchronized(stateLock) {
+            if (!isAutoPaused) return
+            val ctx = currentContext
+            if (ctx == null) {
+                cancelPendingAutoResumeLocked()
+                cancelRecoveryJobLocked()
+                isAutoPaused = false
+                return
+            }
+            if (!needsPlaybackRefreshNowLocked(allowWhenPaused = true)) {
+                cancelPendingAutoResumeLocked()
+                cancelRecoveryJobLocked()
+                isAutoPaused = false
+                enqueueResumePublicationLocked(ctx, automatic = true)
+            } else {
+                val trackSessionId = currentTrackSessionIdLocked()
+                autoResumeJob?.cancel()
+                autoResumeGeneration += 1
+                val generation = autoResumeGeneration
+                autoResumeJob = scope.launch {
+                    val refreshed = refreshCurrentPlaybackIfDueSuspend("resume") ?: return@launch
+                    val queued = synchronized(stateLock) {
+                        if (!isAutoPaused ||
+                            autoResumeGeneration != generation ||
+                            currentTrackSessionIdLocked() != trackSessionId
+                        ) {
+                            return@synchronized false
+                        }
+                        val latest = currentContext ?: return@synchronized false
+                        isAutoPaused = false
+                        autoResumeJob = null
+                        cancelRecoveryJobLocked()
+                        enqueueResumePublicationLocked(
+                            latest.copy(track = refreshed.track, playback = refreshed.playback),
+                            automatic = true,
+                        )
+                    }
+                    if (queued) {
+                        drainPublications()
+                    }
+                }
+                false
+            }
+        }
+        if (shouldDrain) {
+            drainPublications()
+        }
+    }
+
+    override fun resume() {
+        val trackSessionId = prepareManualResume() ?: run {
+            startNextIfStopped()
+            return
+        }
+        val refreshed = refreshCurrentPlaybackIfDue("resume") ?: return
+        finishManualResume(trackSessionId, refreshed)
+    }
+
+    /**
+     * Suspending counterpart to [resume] so coroutine-backed packet handlers can refresh an
+     * expiring URL without blocking a worker thread in `runBlocking` and honor session cancellation.
+     */
+    internal suspend fun resumeAsync() {
+        val trackSessionId = prepareManualResume() ?: run {
+            startNextIfStopped()
+            return
+        }
+        val refreshed = refreshCurrentPlaybackIfDueSuspend("resume") ?: return
+        finishManualResume(trackSessionId, refreshed)
+    }
+
+    override fun seek(positionMs: Long) {
+        val (trackSessionId, shouldRefresh) = prepareSeek() ?: return
+        val refreshed = if (shouldRefresh) {
+            refreshCurrentPlaybackIfDue("seek") ?: return
+        } else {
+            null
+        }
+        finishSeek(positionMs, trackSessionId, refreshed)
+    }
+
+    /**
+     * Suspending counterpart to [seek] so coroutine-backed packet handlers honor session cancellation
+     * when refreshing an expiring URL.
+     */
+    internal suspend fun seekAsync(positionMs: Long) {
+        val (trackSessionId, shouldRefresh) = prepareSeek() ?: return
+        val refreshed = if (shouldRefresh) {
+            refreshCurrentPlaybackIfDueSuspend("seek") ?: return
+        } else {
+            null
+        }
+        finishSeek(positionMs, trackSessionId, refreshed)
+    }
+
+    override fun skip() {
+        val generation = synchronized(stateLock) {
+            val gen = startGeneration
+            if (advancingGeneration == gen) {
+                logger.debug("Skip already in flight for generation {}, discarding redundant skip.", gen)
+                return
+            }
+            cancelRecoveryJobLocked()
+            advancingGeneration = gen
+            gen
+        }
+        scope.launch {
+            var started = false
+            try {
+                started = startNextPlayableTrack(
+                    stopWhenExhausted = true,
+                    generation = generation,
+                    requireAutoStartPermission = false,
+                )
+            } finally {
+                synchronized(stateLock) {
+                    if (advancingGeneration == generation) {
+                        advancingGeneration = null
+                    }
+                }
+            }
+            if (!started) {
+                scheduleRecoveryIfNeeded()
+            }
+        }
+    }
+
+    override fun stop() {
+        stop(manual = true)
+    }
+
+    /**
+     * Returns true when the current playback context is eligible for an upstream URL refresh now.
+     */
+    fun needsPlaybackRefreshNow(allowWhenPaused: Boolean = false): Boolean = synchronized(stateLock) {
+        needsPlaybackRefreshNowLocked(allowWhenPaused)
+    }
+
+    /**
+     * Build a [PlaybackSnapshot] for a newly active or late-joining client, reflecting the current playback position.
+     * Returns null if nothing is playing.
+     */
+    fun buildPlaybackSnapshot(): PlaybackSnapshot? {
+        val ctx = synchronized(stateLock) { currentContext } ?: return null
+        val effective = if (ctx.state is PlaybackState.Paused) {
+            ctx
+        } else {
+            refreshCurrentPlaybackIfDue("playback_snapshot") ?: return null
+        }
+        return effective.toPlaybackSnapshot()
+    }
+
+    /**
+     * Suspending counterpart to [buildPlaybackSnapshot] that refreshes an expiring playback URL
+     * without blocking the calling thread.
+     */
+    suspend fun buildPlaybackSnapshotAsync(): PlaybackSnapshot? {
+        val ctx = synchronized(stateLock) { currentContext } ?: return null
+        val effective = if (ctx.state is PlaybackState.Paused) {
+            ctx
+        } else {
+            refreshCurrentPlaybackIfDueSuspend("playback_snapshot") ?: return null
+        }
+        return effective.toPlaybackSnapshot()
+    }
+
+    /**
+     * Emits the latest catch-up snapshot on the same FIFO publication queue as live broadcasts so
+     * concurrent transitions cannot reorder `STATE_UPDATE` ahead of `PLAYBACK_SNAPSHOT_PUSH`.
+     */
+    internal fun publishCatchUpSnapshot(send: (PlaybackSnapshot) -> Unit) {
+        commitAndPublish {
+            val snapshot = currentContext?.toPlaybackSnapshot() ?: return@commitAndPublish null
+            return@commitAndPublish { send(snapshot) }
+        }
+    }
+
+    internal suspend fun publishCatchUpSnapshotAsync(send: (PlaybackSnapshot) -> Unit) {
+        val ctx = synchronized(stateLock) { currentContext } ?: return
+        if (ctx.state !is PlaybackState.Paused) {
+            refreshCurrentPlaybackIfDueSuspend("playback_snapshot") ?: return
+        }
+        commitAndPublish {
+            val snapshot = currentContext?.toPlaybackSnapshot() ?: return@commitAndPublish null
+            return@commitAndPublish { send(snapshot) }
+        }
+    }
+
+    fun clearPlaybackCache() {
+        resolver.clearCache()
+    }
+
+    /**
+     * Cancels scheduled background jobs (auto-advance, pending auto-resume, cooldown recovery)
+     * during server session teardown or runtime shutdown.
+     */
+    internal fun cancelBackgroundJobs() {
+        synchronized(stateLock) {
+            cancelAdvanceJobLocked()
+            cancelPendingAutoResumeLocked()
+            cancelRecoveryJobLocked()
+        }
+    }
+
+    /**
+     * Schedules a single delayed recovery attempt when playback is stopped with an active audience
+     * and either deferred user-queue tracks or autoplay have a bounded cooldown/backoff remaining.
+     */
+    internal fun scheduleRecoveryIfNeeded() {
+        val eligible = synchronized(stateLock) {
+            currentContext == null &&
+                autoStartPolicy == AutoStartPolicy.ALLOWED &&
+                advancingGeneration == null &&
+                hasAudience()
+        }
+        if (!eligible) return
+
+        val nowNanos = nanoClock()
+        val queuedSourceIds = queue.userQueueSnapshot().mapNotNull { it.sourceId }.toSet()
+        val userCooldownMs = upstreamGuard.minRemainingCooldownMs(
+            sourceIds = queuedSourceIds,
+            bucket = SourceOperationBucket.PLAYBACK,
+            nowNanos = nowNanos,
+        )
+        val autoplayDelayMs = queue.nextAutoplayRetryDelayMs?.invoke()
+        val rawDelayMs = when {
+            userCooldownMs != null && autoplayDelayMs != null -> minOf(userCooldownMs, autoplayDelayMs)
+            userCooldownMs != null -> userCooldownMs
+            else -> autoplayDelayMs
+        } ?: return
+
+        val effectiveDelayMs = (rawDelayMs + recoveryBufferMs.coerceAtLeast(0L))
+            .coerceAtLeast(minRecoveryDelayMs.coerceAtLeast(1L))
+
+        synchronized(stateLock) {
+            if (currentContext != null ||
+                autoStartPolicy != AutoStartPolicy.ALLOWED ||
+                advancingGeneration != null ||
+                !hasAudience()
+            ) {
+                return
+            }
+            cancelRecoveryJobLocked()
+            logger.debug("Scheduling playback cooldown recovery in {}ms.", effectiveDelayMs)
+            recoveryJob = scope.launch {
+                delay(effectiveDelayMs.milliseconds)
+                synchronized(stateLock) {
+                    recoveryJob = null
+                }
+                if (hasAudience()) {
+                    startNextIfStopped()
+                }
+            }
+        }
+    }
+
+    /**
+     * Skip the current track only when its stable identity matches [sourceId] and [trackId].
+     */
+    fun skipIfCurrentTrackMatches(sourceId: String, trackId: String): Boolean {
+        val current = synchronized(stateLock) { currentContext?.track } ?: return false
+        if (current.sourceId != sourceId || current.id != trackId) return false
+        skip()
+        return true
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal state transitions & publication queue
+    // -------------------------------------------------------------------------
+
+    private inline fun commitAndPublish(block: () -> (() -> Unit)?) {
+        val queued = synchronized(stateLock) {
+            val action = block() ?: return@synchronized false
+            pendingPublications.addLast(action)
+            true
+        }
+        if (queued) {
+            drainPublications()
+        }
+    }
+
+    private fun drainPublications() {
+        synchronized(publishLock) {
+            while (true) {
+                val next = synchronized(stateLock) { pendingPublications.removeFirstOrNull() } ?: return
+                try {
+                    next()
+                } catch (t: Throwable) {
+                    logger.error("Unexpected failure while publishing playback update: {}", t.message, t)
+                }
+            }
+        }
+    }
+
     private fun playInternal(
         track: TrackInfo,
         playback: PlaybackResource,
         fromAutoplay: Boolean,
+        trackSource: TrackQueue.NextTrack.Source?,
+        enqueuedBy: UUID?,
+        clearAdvancingGeneration: Long? = null,
+        clearInFlight: Boolean = false,
     ): PlayInternalResult {
         if (!track.isAvailable) {
             val reason = track.unavailabilityMessage()
             logger.warn("Refusing to play unavailable track '{}': {}", track.title, reason)
             return playFailed(track, fromAutoplay, reason)
         }
-        val finalTrack = sanitizeTrackForClient(track)
+        val finalTrack = resolver.sanitizeTrackForClient(track)
         if (playback.url.isBlank()) {
             logger.error("Refusing to play '{}' because the final playback resource URL is blank.", finalTrack.title)
             return playFailed(finalTrack, fromAutoplay, LocalizedText.key("error.moemusic.internal"))
         }
-        when (val playbackVerdict = MediaUrlPolicy.evaluate(playback.url, serverOutboundPolicy())) {
+        when (val playbackVerdict = resolver.evaluateMediaUrl(playback.url)) {
             MediaUrlPolicyResult.Allow -> Unit
             is MediaUrlPolicyResult.Reject -> {
                 logger.warn(
-                    "Refusing to play '{}' because server media policy blocked {}",
+                    "Refusing to play '{}' because its resolved playback resource was blocked by server media policy: {}",
                     finalTrack.title,
-                    playback.url,
+                    playbackVerdict.reason.debugString(),
                 )
                 return playFailed(finalTrack, fromAutoplay, playbackVerdict.reason)
             }
         }
+
         val serverStartMonotonic = System.nanoTime() + BUFFER_NS
         val newContext = TrackContext(
             track = finalTrack,
@@ -450,17 +837,6 @@ class ServerPlaybackController(
             serverStartMonotonic = serverStartMonotonic,
             serverResumeMonotonic = serverStartMonotonic,
         )
-        val publishVersion = synchronized(playbackStateLock) {
-            cancelPendingAutoResumeLocked()
-            cancelAdvanceJob()
-            isAutoPaused = false  // explicit play clears any auto-pause state
-            autoStartPolicy = AutoStartPolicy.ALLOWED
-            startGeneration += 1
-            currentContext = newContext
-            markCurrentPlaybackFresh(playback)
-            scheduleAdvance(finalTrack, positionMs = 0L, startDelayMs = BUFFER_NS / 1_000_000L)
-            nextPublishVersionLocked()
-        }
         val msg = PlaybackSnapshotPush(
             snapshot = finalTrack.playbackSnapshot(
                 playback = playback,
@@ -469,16 +845,36 @@ class ServerPlaybackController(
                 anchorServerMonotonic = serverStartMonotonic,
             ),
             reason = PlaybackSnapshotPushReason.PLAYBACK_SNAPSHOT_PUSH_REASON_NEW_TRACK,
-        )
-        publishIfLatest(publishVersion) {
-            broadcast(PacketIds.PLAYBACK_SNAPSHOT_PUSH, msg.encode())
-            eventBus.fire(
-                OnPlaybackStarted(
-                    track = finalTrack,
-                    playback = playback,
-                    fromAutoplay = fromAutoplay,
+        ).encode()
+
+        commitAndPublish {
+            cancelPendingAutoResumeLocked()
+            cancelAdvanceJobLocked()
+            cancelRecoveryJobLocked()
+            isAutoPaused = false
+            autoStartPolicy = AutoStartPolicy.ALLOWED
+            startGeneration += 1
+            if (clearAdvancingGeneration != null && advancingGeneration == clearAdvancingGeneration) {
+                advancingGeneration = null
+            }
+            if (clearInFlight) {
+                inFlightNextTrack = null
+            }
+            currentContext = newContext
+            currentTrackSource = trackSource
+            currentTrackEnqueuedBy = if (trackSource == TrackQueue.NextTrack.Source.USER_QUEUE) enqueuedBy else null
+            refreshDeadline = resolver.deadlineForFresh(playback)
+            scheduleAdvanceLocked(finalTrack, positionMs = 0L, startDelayMs = BUFFER_NS / 1_000_000L)
+            return@commitAndPublish {
+                broadcast(PacketIds.PLAYBACK_SNAPSHOT_PUSH, msg)
+                eventBus.fire(
+                    OnPlaybackStarted(
+                        track = finalTrack,
+                        playback = playback,
+                        fromAutoplay = fromAutoplay,
+                    )
                 )
-            )
+            }
         }
         logger.info(
             "Playback started: source={} id={} title='{}' autoplay={} durationMs={}",
@@ -507,176 +903,92 @@ class ServerPlaybackController(
         return PlayInternalResult.Failed(reason)
     }
 
-    /**
-     * Pause playback. Computes current position from elapsed monotonic time and
-     * broadcasts a [StateUpdate] with [PlaybackStateProto.PAUSED].
-     */
-    override fun pause() {
-        pause(automatic = false)
-    }
-
     private fun pause(automatic: Boolean) {
-        val paused = synchronized(playbackStateLock) {
+        var pausedInfo: Pair<TrackInfo, Long>? = null
+        commitAndPublish {
             cancelPendingAutoResumeLocked()
+            cancelRecoveryJobLocked()
             if (!automatic) {
                 isAutoPaused = false
             }
-            val ctx = currentContext ?: return@synchronized null
-            if (ctx.state !is PlaybackState.Playing) return@synchronized null
-            if (automatic && isAutoPaused) return@synchronized null
+            val ctx = currentContext ?: return@commitAndPublish null
+            if (ctx.state !is PlaybackState.Playing) return@commitAndPublish null
+            if (automatic && isAutoPaused) return@commitAndPublish null
             val positionMs = ((System.nanoTime() - ctx.serverStartMonotonic) / 1_000_000L).coerceAtLeast(0L)
-            cancelAdvanceJob()
+            cancelAdvanceJobLocked()
             currentContext = ctx.copy(state = PlaybackState.Paused(positionMs))
             if (automatic) {
                 isAutoPaused = true
             }
-            Triple(ctx, positionMs, nextPublishVersionLocked())
-        } ?: return
-        val (ctx, positionMs, publishVersion) = paused
-        val msg = StateUpdate(
-            state = PlaybackStateProto.PAUSED,
-            position_ms = positionMs,
-            position_anchor_server_monotonic = 0L,
-        )
-        publishIfLatest(publishVersion) {
-            broadcast(PacketIds.STATE_UPDATE, msg.encode())
-            eventBus.fire(
-                OnPlaybackPaused(
-                    track = ctx.track,
-                    positionMs = positionMs,
-                    automatic = automatic,
+            pausedInfo = ctx.track to positionMs
+            val msg = StateUpdate(
+                state = PlaybackStateProto.PAUSED,
+                position_ms = positionMs,
+                position_anchor_server_monotonic = 0L,
+            ).encode()
+            return@commitAndPublish {
+                broadcast(PacketIds.STATE_UPDATE, msg)
+                eventBus.fire(
+                    OnPlaybackPaused(
+                        track = ctx.track,
+                        positionMs = positionMs,
+                        automatic = automatic,
+                    )
                 )
-            )
+            }
         }
+        val (track, positionMs) = pausedInfo ?: return
         if (automatic) {
             logger.info(
                 "Playback auto-paused (no active listeners): source={} id={} title='{}' positionMs={}",
-                ctx.track.sourceId.orEmpty(),
-                ctx.track.id,
-                ctx.track.title,
+                track.sourceId.orEmpty(),
+                track.id,
+                track.title,
                 positionMs,
             )
         } else {
             logger.info(
                 "Playback paused: source={} id={} title='{}' positionMs={}",
-                ctx.track.sourceId.orEmpty(),
-                ctx.track.id,
-                ctx.track.title,
+                track.sourceId.orEmpty(),
+                track.id,
+                track.title,
                 positionMs,
             )
         }
     }
 
-    /**
-     * Automatically pause playback when all tracked clients have disconnected.
-     *
-     * The same pause path is used as a manual pause, so the auto-advance timer is also
-     * cancelled here and rebuilt only when playback resumes.
-     */
-    fun autoPause() {
-        pause(automatic = true)
-    }
-
-    /**
-     * Resume playback after an [autoPause]. No-op if not currently auto-paused.
-     *
-     * When the paused track's URL needs an upstream refresh, the refresh runs asynchronously on
-     * [scope] so caller threads (such as server packet handlers on first client join) do not block
-     * on network I/O. If all listeners leave before the refresh completes, [autoPause] cancels the
-     * pending auto-resume while preserving [isAutoPaused].
-     */
-    fun autoResume() {
-        val immediate = synchronized(playbackStateLock) {
-            if (!isAutoPaused) return
-            val ctx = currentContext
-            if (ctx == null) {
-                cancelPendingAutoResumeLocked()
-                isAutoPaused = false
-                return
-            }
-            if (!needsPlaybackRefreshNow(allowWhenPaused = true)) {
-                cancelPendingAutoResumeLocked()
-                isAutoPaused = false
-                commitResumeLocked(ctx)
-            } else {
-                val trackSessionId = currentTrackSessionId
-                autoResumeJob?.cancel()
-                autoResumeGeneration += 1
-                val generation = autoResumeGeneration
-                autoResumeJob = scope.launch {
-                    val refreshed = refreshCurrentPlaybackIfDueSuspend("resume") ?: return@launch
-                    val resumed = synchronized(playbackStateLock) {
-                        if (!isAutoPaused ||
-                            autoResumeGeneration != generation ||
-                            currentTrackSessionId != trackSessionId
-                        ) {
-                            return@synchronized null
-                        }
-                        val latest = currentContext ?: return@synchronized null
-                        isAutoPaused = false
-                        autoResumeJob = null
-                        commitResumeLocked(latest.copy(track = refreshed.track, playback = refreshed.playback))
-                    } ?: return@launch
-                    emitResumeBroadcastAndEvent(resumed, automatic = true)
-                }
-                null
-            }
-        }
-        if (immediate != null) {
-            emitResumeBroadcastAndEvent(immediate, automatic = true)
-        }
-    }
-
-    /**
-     * Resume from pause. Computes a fresh position anchor so clients can land at the correct position,
-     * then broadcasts [StateUpdate].
-     */
-    override fun resume() {
-        val trackSessionId = prepareManualResume() ?: run {
-            startNextIfStopped()
-            return
-        }
-
-        val refreshed = refreshCurrentPlaybackIfDue("resume") ?: return
-        finishManualResume(trackSessionId, refreshed)
-    }
-
-    /**
-     * Suspending counterpart to [resume] so coroutine-backed packet handlers can refresh an
-     * expiring URL without blocking a worker thread in `runBlocking` and honor session cancellation.
-     */
-    internal suspend fun resumeAsync() {
-        val trackSessionId = prepareManualResume() ?: run {
-            startNextIfStopped()
-            return
-        }
-
-        val refreshed = refreshCurrentPlaybackIfDueSuspend("resume") ?: return
-        finishManualResume(trackSessionId, refreshed)
-    }
-
-    private fun prepareManualResume(): Long? = synchronized(playbackStateLock) {
+    private fun prepareManualResume(): Long? = synchronized(stateLock) {
         cancelPendingAutoResumeLocked()
+        cancelRecoveryJobLocked()
         isAutoPaused = false
         if (currentContext == null) {
             allowAutoStartLocked()
             null
         } else {
-            currentTrackSessionId
+            currentTrackSessionIdLocked()
         }
     }
 
     private fun finishManualResume(trackSessionId: Long, refreshed: TrackContext) {
-        val resumed = synchronized(playbackStateLock) {
-            if (currentTrackSessionId != trackSessionId) return@synchronized null
-            val latest = currentContext ?: return@synchronized null
-            commitResumeLocked(latest.copy(track = refreshed.track, playback = refreshed.playback))
-        } ?: return
-        emitResumeBroadcastAndEvent(resumed, automatic = false)
+        val queued = synchronized(stateLock) {
+            if (currentTrackSessionIdLocked() != trackSessionId) return@synchronized false
+            val latest = currentContext ?: return@synchronized false
+            cancelRecoveryJobLocked()
+            enqueueResumePublicationLocked(
+                latest.copy(track = refreshed.track, playback = refreshed.playback),
+                automatic = false,
+            )
+        }
+        if (queued) {
+            drainPublications()
+        }
     }
 
-    private fun commitResumeLocked(refreshReadyContext: TrackContext): ResumedTransition? {
-        val pausePos = (refreshReadyContext.state as? PlaybackState.Paused)?.positionMs ?: return null
+    private fun enqueueResumePublicationLocked(
+        refreshReadyContext: TrackContext,
+        automatic: Boolean,
+    ): Boolean {
+        val pausePos = (refreshReadyContext.state as? PlaybackState.Paused)?.positionMs ?: return false
         autoStartPolicy = AutoStartPolicy.ALLOWED
         val anchorServerMonotonic = System.nanoTime()
         val newStart = anchorServerMonotonic - pausePos * 1_000_000L
@@ -685,89 +997,53 @@ class ServerPlaybackController(
             serverStartMonotonic = newStart,
             serverResumeMonotonic = anchorServerMonotonic,
         )
-        scheduleAdvance(refreshReadyContext.track, positionMs = pausePos)
-        return ResumedTransition(
-            track = refreshReadyContext.track,
-            playback = refreshReadyContext.playback,
-            positionMs = pausePos,
-            anchorServerMonotonic = anchorServerMonotonic,
-            publishVersion = nextPublishVersionLocked(),
-        )
-    }
-
-    private fun emitResumeBroadcastAndEvent(resumed: ResumedTransition, automatic: Boolean) {
+        scheduleAdvanceLocked(refreshReadyContext.track, positionMs = pausePos)
         val msg = StateUpdate(
             state = PlaybackStateProto.PLAYING,
-            position_ms = resumed.positionMs,
-            position_anchor_server_monotonic = resumed.anchorServerMonotonic,
-            playback = resumed.playback.toProto(),
-        )
-        publishIfLatest(resumed.publishVersion) {
-            broadcast(PacketIds.STATE_UPDATE, msg.encode())
+            position_ms = pausePos,
+            position_anchor_server_monotonic = anchorServerMonotonic,
+            playback = refreshReadyContext.playback.toProto(),
+        ).encode()
+        pendingPublications.addLast {
+            broadcast(PacketIds.STATE_UPDATE, msg)
             eventBus.fire(
                 OnPlaybackResumed(
-                    track = resumed.track,
-                    positionMs = resumed.positionMs,
+                    track = refreshReadyContext.track,
+                    positionMs = pausePos,
                     automatic = automatic,
                 )
             )
+            if (automatic) {
+                logger.info(
+                    "Playback auto-resumed (active listener joined): source={} id={} title='{}' positionMs={}",
+                    refreshReadyContext.track.sourceId.orEmpty(),
+                    refreshReadyContext.track.id,
+                    refreshReadyContext.track.title,
+                    pausePos,
+                )
+            } else {
+                logger.info(
+                    "Playback resumed: source={} id={} title='{}' positionMs={}",
+                    refreshReadyContext.track.sourceId.orEmpty(),
+                    refreshReadyContext.track.id,
+                    refreshReadyContext.track.title,
+                    pausePos,
+                )
+            }
         }
-        if (automatic) {
-            logger.info(
-                "Playback auto-resumed (active listener joined): source={} id={} title='{}' positionMs={}",
-                resumed.track.sourceId.orEmpty(),
-                resumed.track.id,
-                resumed.track.title,
-                resumed.positionMs,
-            )
-        } else {
-            logger.info(
-                "Playback resumed: source={} id={} title='{}' positionMs={}",
-                resumed.track.sourceId.orEmpty(),
-                resumed.track.id,
-                resumed.track.title,
-                resumed.positionMs,
-            )
-        }
+        return true
     }
 
-    /**
-     * Seek to [positionMs]. Works whether playing or paused.
-     * Broadcasts [StateUpdate] with an immediate position anchor when currently playing.
-     */
-    override fun seek(positionMs: Long) {
-        val (trackSessionId, shouldRefresh) = prepareSeek() ?: return
-        val refreshed = if (shouldRefresh) {
-            refreshCurrentPlaybackIfDue("seek") ?: return
-        } else {
-            null
-        }
-        finishSeek(positionMs, trackSessionId, refreshed)
-    }
-
-    /**
-     * Suspending counterpart to [seek] so coroutine-backed packet handlers honor session cancellation
-     * when refreshing an expiring URL.
-     */
-    internal suspend fun seekAsync(positionMs: Long) {
-        val (trackSessionId, shouldRefresh) = prepareSeek() ?: return
-        val refreshed = if (shouldRefresh) {
-            refreshCurrentPlaybackIfDueSuspend("seek") ?: return
-        } else {
-            null
-        }
-        finishSeek(positionMs, trackSessionId, refreshed)
-    }
-
-    private fun prepareSeek(): Pair<Long, Boolean>? = synchronized(playbackStateLock) {
+    private fun prepareSeek(): Pair<Long, Boolean>? = synchronized(stateLock) {
         val initialContext = currentContext ?: return@synchronized null
-        currentTrackSessionId to (initialContext.state is PlaybackState.Playing)
+        currentTrackSessionIdLocked() to (initialContext.state is PlaybackState.Playing)
     }
 
     private fun finishSeek(positionMs: Long, trackSessionId: Long, refreshed: TrackContext?) {
-        val transition = synchronized(playbackStateLock) {
-            if (currentTrackSessionId != trackSessionId) return@synchronized null
-            val live = currentContext ?: return@synchronized null
+        var seekLog: SeekLogInfo? = null
+        commitAndPublish {
+            if (currentTrackSessionIdLocked() != trackSessionId) return@commitAndPublish null
+            val live = currentContext ?: return@commitAndPublish null
             val ctx = if (refreshed != null) {
                 live.copy(track = refreshed.track, playback = refreshed.playback)
             } else {
@@ -789,378 +1065,70 @@ class ServerPlaybackController(
                 serverResumeMonotonic = if (isPlaying) anchorServerMonotonic else ctx.serverResumeMonotonic,
             )
             if (isPlaying) {
-                scheduleAdvance(ctx.track, positionMs = normalizedPositionMs)
+                scheduleAdvanceLocked(ctx.track, positionMs = normalizedPositionMs)
             } else {
-                cancelAdvanceJob()
+                cancelAdvanceJobLocked()
             }
-            SeekTransition(
-                track = ctx.track,
-                playback = ctx.playback,
-                normalizedPositionMs = normalizedPositionMs,
-                isPlaying = isPlaying,
-                anchorServerMonotonic = anchorServerMonotonic,
-                publishVersion = nextPublishVersionLocked(),
-            )
-        } ?: return
-
-        if (transition.normalizedPositionMs != positionMs) {
+            seekLog = SeekLogInfo(ctx.track, normalizedPositionMs, isPlaying)
+            val protoState = if (isPlaying) PlaybackStateProto.PLAYING else PlaybackStateProto.PAUSED
+            val msg = StateUpdate(
+                state = protoState,
+                position_ms = normalizedPositionMs,
+                position_anchor_server_monotonic = anchorServerMonotonic,
+                playback = if (isPlaying) ctx.playback.toProto() else null,
+            ).encode()
+            return@commitAndPublish {
+                broadcast(PacketIds.STATE_UPDATE, msg)
+                eventBus.fire(
+                    OnPlaybackSeeked(
+                        track = ctx.track,
+                        positionMs = normalizedPositionMs,
+                        wasPlaying = isPlaying,
+                    )
+                )
+            }
+        }
+        val info = seekLog ?: return
+        if (info.normalizedPositionMs != positionMs) {
             logger.warn(
                 "Playback seek position clamped: requestedMs={} normalizedMs={} source={} id={} title='{}'",
                 positionMs,
-                transition.normalizedPositionMs,
-                transition.track.sourceId.orEmpty(),
-                transition.track.id,
-                transition.track.title,
-            )
-        }
-        val protoState = if (transition.isPlaying) PlaybackStateProto.PLAYING else PlaybackStateProto.PAUSED
-        val msg = StateUpdate(
-            state = protoState,
-            position_ms = transition.normalizedPositionMs,
-            position_anchor_server_monotonic = transition.anchorServerMonotonic,
-            playback = if (transition.isPlaying) transition.playback.toProto() else null,
-        )
-        publishIfLatest(transition.publishVersion) {
-            broadcast(PacketIds.STATE_UPDATE, msg.encode())
-            eventBus.fire(
-                OnPlaybackSeeked(
-                    track = transition.track,
-                    positionMs = transition.normalizedPositionMs,
-                    wasPlaying = transition.isPlaying,
-                )
+                info.normalizedPositionMs,
+                info.track.sourceId.orEmpty(),
+                info.track.id,
+                info.track.title,
             )
         }
         logger.info(
             "Playback seeked: source={} id={} title='{}' positionMs={} wasPlaying={}",
-            transition.track.sourceId.orEmpty(),
-            transition.track.id,
-            transition.track.title,
-            transition.normalizedPositionMs,
-            transition.isPlaying,
+            info.track.sourceId.orEmpty(),
+            info.track.id,
+            info.track.title,
+            info.normalizedPositionMs,
+            info.isPlaying,
         )
     }
 
-    /**
-     * Skip the current track. Resolves the URL of the next track just-in-time then calls [play].
-     * If the queue is empty, calls [stop] instead.
-     */
-    override fun skip() {
-        val generation = startGeneration
-        synchronized(advanceLock) {
-            if (advancingGeneration == generation) {
-                logger.debug("Skip already in flight for generation {}, discarding redundant skip.", generation)
-                return
-            }
-            advancingGeneration = generation
-        }
-        scope.launch {
-            try {
-                startNextPlayableTrack(
-                    stopWhenExhausted = true,
-                    generation = generation,
-                    requireAutoStartPermission = false,
-                )
-            } finally {
-                synchronized(advanceLock) {
-                    if (advancingGeneration == generation) {
-                        advancingGeneration = null
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Stop playback. Broadcasts [StateUpdate] with [PlaybackStateProto.STOPPED] and clears state.
-     */
-    override fun stop() {
-        stop(manual = true)
-    }
-
-    /**
-     * Returns true when the current playback context is eligible for an upstream URL refresh now.
-     *
-     * Packet handlers use this to keep the common fresh-cache path synchronous while offloading
-     * actual network refreshes to a background coroutine.
-     */
-    fun needsPlaybackRefreshNow(allowWhenPaused: Boolean = false): Boolean {
-        val ctx = currentContext ?: return false
-        if (ctx.state is PlaybackState.Stopped) return false
-        if (!allowWhenPaused && ctx.state is PlaybackState.Paused) return false
-        if (!canRefreshCurrentPlayback(ctx)) return false
-        val sourceId = ctx.track.sourceId ?: return false
-        if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) return false
-        return !isBeforeRefreshDeadline(nanoClock())
-    }
-
-    /**
-     * Build a [PlaybackSnapshot] for a newly active or late-joining client, reflecting the current playback position.
-     * Returns null if nothing is playing.
-     *
-     * Paused tracks intentionally skip upstream refresh; clients do not pre-open streams while
-     * paused and [resume] refreshes if needed before broadcasting `PLAYING`.
-     */
-    fun buildPlaybackSnapshot(): PlaybackSnapshot? {
-        val ctx = currentContext ?: return null
-        val effective = if (ctx.state is PlaybackState.Paused) {
-            ctx
-        } else {
-            refreshCurrentPlaybackIfDue("playback_snapshot") ?: return null
-        }
-        return effective.toPlaybackSnapshot()
-    }
-
-    /**
-     * Suspending counterpart to [buildPlaybackSnapshot] that refreshes an expiring playback URL
-     * without blocking the calling thread.
-     */
-    suspend fun buildPlaybackSnapshotAsync(): PlaybackSnapshot? {
-        val ctx = currentContext ?: return null
-        val effective = if (ctx.state is PlaybackState.Paused) {
-            ctx
-        } else {
-            refreshCurrentPlaybackIfDueSuspend("playback_snapshot") ?: return null
-        }
-        return effective.toPlaybackSnapshot()
-    }
-
-    /**
-     * Emits the latest catch-up snapshot serialized with live playback broadcasts so an in-flight
-     * async [autoResume] or [stop] cannot reorder `STATE_UPDATE` ahead of `PLAYBACK_SNAPSHOT_PUSH`.
-     */
-    internal fun publishCatchUpSnapshot(send: (PlaybackSnapshot) -> Unit) {
-        synchronized(publishLock) {
-            val snapshot = currentContext?.toPlaybackSnapshot() ?: return
-            send(snapshot)
-        }
-    }
-
-    internal suspend fun publishCatchUpSnapshotAsync(send: (PlaybackSnapshot) -> Unit) {
-        val ctx = currentContext ?: return
-        if (ctx.state !is PlaybackState.Paused) {
-            refreshCurrentPlaybackIfDueSuspend("playback_snapshot") ?: return
-        }
-        synchronized(publishLock) {
-            val snapshot = currentContext?.toPlaybackSnapshot() ?: return
-            send(snapshot)
-        }
-    }
-
-    fun clearPlaybackCache() {
-        synchronized(playbackCacheLock) {
-            playbackCacheGeneration += 1L
-            playbackResolutionCache.clear()
-        }
-        resolveSingleflight.clear()
-    }
-
-    // -------------------------------------------------------------------------
-    // Internal helpers
-    // -------------------------------------------------------------------------
-
-    /**
-     * Resolve [track] to a directly playable client resource.
-     *
-     * All playable tracks must have a [TrackInfo.sourceId] so the correct
-     * [org.lolicode.moemusic.api.MusicSource.resolve]
-     * implementation is dispatched. The source receives the full [TrackInfo]; it uses [TrackInfo.id]
-     * to locate and sign the audio stream.
-     */
-    private suspend fun resolveTrackForPlayback(
-        track: TrackInfo,
-        refreshMetadata: Boolean = true,
-        allowPlaybackCache: Boolean = true,
-    ): UserResult<ResolvedPlayback> {
-        if (!track.isAvailable) {
-            logger.info(
-                "Refusing to resolve unavailable track '{}': {}",
-                track.title,
-                track.unavailabilityMessage().debugString()
-            )
-            return UserResult.Error(track.unavailabilityMessage())
-        }
-        val sourceId = track.sourceId
-        if (sourceId == null) {
-            logger.error(
-                "Refusing to play '{}' because it has no sourceId; all queued tracks must be associated with a source.",
-                track.title
-            )
-            return UserResult.Error(LocalizedText.key("error.moemusic.internal"))
-        }
-
-        val source = PluginManager.musicSourceSnapshot().firstOrNull { it.id == sourceId }
-        if (source == null) {
-            logger.error(
-                "Refusing to play '{}' because source '{}' is not registered.",
-                track.title, sourceId,
-            )
-            return UserResult.Error(LocalizedText.key("error.moemusic.internal"))
-        }
-
-        val cacheKey = track.id.takeIf(String::isNotBlank)?.let { PlaybackCacheKey(sourceId, it) }
-        val cachedResolution = if (allowPlaybackCache && cacheKey != null) {
-            lookupCachedPlaybackResolution(cacheKey)
-        } else {
-            null
-        }
-
-        val resolution = if (cachedResolution != null) {
-            logger.debug("Reusing cached playback resource for '{}' (source='{}').", track.title, sourceId)
-            cachedResolution
-        } else {
-            if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
-                logger.debug(
-                    "Skipping upstream resolve for '{}' (source='{}') while playback circuit breaker is open.",
-                    track.title,
-                    sourceId,
-                )
-                return UserResult.Error(SourceUpstreamGuard.rateLimitMessage())
-            }
-
-            val resolveAction: suspend () -> UserResult<PlaybackResolution> = {
-                val cacheGeneration = playbackCacheGeneration
-                try {
-                    val resolved = source.resolve(track)
-                    SourceUpstreamGuard.recordSuccess(sourceId, SourceOperationBucket.PLAYBACK)
-                    if (cacheKey != null) {
-                        cachePlaybackResolutionIfEligible(cacheKey, resolved, cacheGeneration)
-                    }
-                    UserResult.Success(resolved)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                        SourceUpstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
-                    }
-                    logger.error(
-                        "Failed to resolve playback resource for '{}' (source='{}'): {}",
-                        track.title,
-                        sourceId,
-                        e.message,
-                        e
-                    )
-                    UserResult.Error(UserFacingErrors.classify(e))
-                }
-            }
-
-            val resolveResult = if (cacheKey != null) {
-                resolveSingleflight.execute(cacheKey, resolveAction)
-            } else {
-                resolveAction()
-            }
-            when (resolveResult) {
-                is UserResult.Success -> resolveResult.value
-                is UserResult.Error -> return resolveResult
-            }
-        }
-
-        val resolvedPlayback = resolution.playback
-        if (resolvedPlayback.url.isBlank()) {
-            logger.error(
-                "Refusing to play '{}' because source '{}' returned a blank playback URL.",
-                track.title,
-                sourceId
-            )
-            return UserResult.Error(LocalizedText.key("error.moemusic.internal"))
-        }
-
-        val resolvedTrack = resolution.trackPatch?.let { patch -> track.applyResolvedTrackPatch(patch) } ?: track
-        val needsDeferredMetadata = refreshMetadata &&
-            resolvedTrack.id.isNotBlank() &&
-            (resolvedTrack.durationMs <= 0L || (source.supportsDeferredMetadataRefresh && !resolvedTrack.lyricsFetched))
-
-        val metadataTrack = if (needsDeferredMetadata) {
-            if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
-                logger.debug(
-                    "Skipping deferred metadata refresh for '{}' (source='{}') while playback circuit breaker is open.",
-                    track.title,
-                    sourceId,
-                )
-                resolvedTrack
-            } else {
-                val metadata = try {
-                    source.getTrackInfo(resolvedTrack.id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                        SourceUpstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
-                    }
-                    logger.warn(
-                        "Ignoring metadata refresh exception for '{}' (source='{}'): {}",
-                        track.title,
-                        sourceId,
-                        e.message,
-                    )
-                    UserResult.Error(UserFacingErrors.classify(e))
-                }
-                when (metadata) {
-                    is UserResult.Success -> {
-                        SourceUpstreamGuard.recordSuccess(sourceId, SourceOperationBucket.PLAYBACK)
-                        metadata.value?.let { refreshed -> resolvedTrack.mergePreservingResolveMetadata(refreshed) }
-                            ?: resolvedTrack.copy { lyricsFetched = true }
-                    }
-
-                    is UserResult.Error -> {
-                        if (SourceUpstreamGuard.isRateLimitMessage(metadata.message)) {
-                            SourceUpstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
-                        }
-                        logger.warn(
-                            "Ignoring metadata refresh failure for '{}' (source='{}'): {}",
-                            track.title,
-                            sourceId,
-                            metadata.message.debugString(),
-                        )
-                        resolvedTrack.copy { lyricsFetched = true }
-                    }
-                }
-            }
-        } else {
-            resolvedTrack
-        }
-
-        return UserResult.Success(ResolvedPlayback(metadataTrack, resolvedPlayback))
-    }
-
-    private fun TrackInfo.applyResolvedTrackPatch(patch: ResolvedTrackPatch): TrackInfo =
-        copy {
-            coverUrl = patch.coverUrl ?: this@applyResolvedTrackPatch.coverUrl
-            album = patch.album ?: this@applyResolvedTrackPatch.album
-            lyricLrc = patch.lyricLrc ?: this@applyResolvedTrackPatch.lyricLrc
-            secondaryLyricLrc = patch.secondaryLyricLrc ?: this@applyResolvedTrackPatch.secondaryLyricLrc
-            patch.lyricsFetched?.let { lyricsFetched = it }
-            loudness = this@applyResolvedTrackPatch.loudness.mergedWith(patch.loudness)
-        }
-
-    private fun TrackInfo.mergePreservingResolveMetadata(refreshed: TrackInfo): TrackInfo =
-        mergePreservingRuntimeMetadata(refreshed).copy {
-            sourceId = refreshed.sourceId ?: this@mergePreservingResolveMetadata.sourceId
-            coverUrl = refreshed.coverUrl ?: this@mergePreservingResolveMetadata.coverUrl
-            album = refreshed.album ?: this@mergePreservingResolveMetadata.album
-            lyricLrc = refreshed.lyricLrc ?: this@mergePreservingResolveMetadata.lyricLrc
-            secondaryLyricLrc =
-                refreshed.secondaryLyricLrc ?: this@mergePreservingResolveMetadata.secondaryLyricLrc
-            lyricsFetched = refreshed.lyricsFetched || this@mergePreservingResolveMetadata.lyricsFetched
-        }
-
     private suspend fun playNow(track: TrackInfo, requesterId: UUID? = null): TrackAddResult {
         queue.removeMatchingUserTrack(track)
-        val resolvedTrack = when (val result = resolveTrackForPlayback(track)) {
+        val resolvedTrack = when (val result = resolver.resolve(track)) {
             is UserResult.Success -> result.value
             is UserResult.Error -> {
                 playFailed(track, fromAutoplay = false, reason = result.message)
                 throw UserFacingException(result.message)
             }
         }
-        currentTrackSource = TrackQueue.NextTrack.Source.USER_QUEUE
-        currentTrackEnqueuedBy = requesterId
-        when (val playResult = playInternal(resolvedTrack.track, resolvedTrack.playback, fromAutoplay = false)) {
+        when (
+            val playResult = playInternal(
+                track = resolvedTrack.track,
+                playback = resolvedTrack.playback,
+                fromAutoplay = false,
+                trackSource = TrackQueue.NextTrack.Source.USER_QUEUE,
+                enqueuedBy = requesterId,
+            )
+        ) {
             PlayInternalResult.Started -> Unit
-            is PlayInternalResult.Failed -> {
-                currentTrackSource = null
-                currentTrackEnqueuedBy = null
-                throw UserFacingException(playResult.reason)
-            }
+            is PlayInternalResult.Failed -> throw UserFacingException(playResult.reason)
         }
         return TrackAddResult.PLAYING_NOW
     }
@@ -1169,119 +1137,233 @@ class ServerPlaybackController(
         stopWhenExhausted: Boolean,
         generation: Long,
         requireAutoStartPermission: Boolean,
-    ) {
-        val startingFromStopped = currentContext == null
-        var encounteredRateLimit = false
-        val deferredRateLimitedUserTracks = mutableListOf<TrackQueue.NextTrack>()
-        try {
-            repeat(MAX_START_ATTEMPTS) {
-                if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) return
+    ): Boolean {
+        val startingFromStopped = synchronized(stateLock) { currentContext == null }
+        val deferredSourcesThisPass = HashSet<String>()
 
-                val next = queue.nextTrack { inFlightNextTrack = it }
-                if (next == null) {
-                    if (stopWhenExhausted) stop(manual = false)
-                    return
-                }
+        repeat(MAX_START_ATTEMPTS) {
+            if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) return false
 
-                val nextSourceId = next.track.sourceId
-                if (encounteredRateLimit &&
-                    nextSourceId != null &&
-                    SourceUpstreamGuard.isOpen(nextSourceId, SourceOperationBucket.PLAYBACK)
-                ) {
-                    inFlightNextTrack = null
-                    if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) {
-                        // Preserve remaining user-queued tracks for the rate-limited source instead of
-                        // draining them; only keep scanning if another queued track is outside cooldown.
-                        deferredRateLimitedUserTracks += next
-                        if (!hasAnyQueuedUserTrackOutsideCooldown()) {
-                            if (stopWhenExhausted) stop(manual = false)
-                            return
+            val next = queue.nextTrackWhere(
+                canPickUserTrack = { candidate -> canAttemptUserTrack(candidate, deferredSourcesThisPass) },
+                fallbackToAutoplayWhenUserTracksDeferred = true,
+                onPopped = { popped ->
+                    synchronized(stateLock) {
+                        inFlightNextTrack = popped
+                    }
+                },
+            )
+            if (next == null) {
+                if (stopWhenExhausted) stop(manual = false)
+                return false
+            }
+
+            val resolvedTrack = try {
+                when (val result = resolver.resolve(next.track)) {
+                    is UserResult.Success -> result.value
+                    is UserResult.Error -> {
+                        synchronized(stateLock) {
+                            inFlightNextTrack = null
+                        }
+                        val isRateLimited = SourceUpstreamGuard.isRateLimitMessage(result.message)
+                        logger.warn(
+                            "Skipping unplayable track '{}' while selecting the next track: {}",
+                            next.track.title,
+                            result.message.debugString(),
+                        )
+                        playFailed(
+                            track = next.track,
+                            fromAutoplay = next.source == TrackQueue.NextTrack.Source.AUTOPLAY,
+                            reason = result.message,
+                        )
+                        if (isRateLimited) {
+                            next.track.sourceId?.let { deferredSourcesThisPass += it }
+                            if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) {
+                                // Preserve the rate-limited user track at the front of the queue so
+                                // it plays automatically once cooldown expires.
+                                requeueIfUserTrack(next)
+                                notifyUserQueueTrackDeferred(next, result.message)
+                            }
+                        } else {
+                            notifyUserQueueTrackSkipped(next, result.message)
                         }
                         return@repeat
                     }
-                    if (!hasAnyAvailableAutoplayCandidate()) {
-                        if (stopWhenExhausted) stop(manual = false)
-                        return
-                    }
-                    return@repeat
                 }
-
-                val resolvedTrack = try {
-                    when (val result = resolveTrackForPlayback(next.track)) {
-                        is UserResult.Success -> result.value
-                        is UserResult.Error -> {
-                            inFlightNextTrack = null
-                            val isRateLimited = SourceUpstreamGuard.isRateLimitMessage(result.message)
-                            logger.warn(
-                                "Skipping unplayable track '{}' while selecting the next track: {}",
-                                next.track.title,
-                                result.message.debugString(),
-                            )
-                            playFailed(
-                                track = next.track,
-                                fromAutoplay = next.source == TrackQueue.NextTrack.Source.AUTOPLAY,
-                                reason = result.message,
-                            )
-                            notifyUserQueueTrackSkipped(next, result.message)
-                            if (isRateLimited) {
-                                encounteredRateLimit = true
-                                // Stop immediately if no other non-cooled-down source can satisfy the next track,
-                                // avoiding a 16-track burst against a rate-limited upstream.
-                                if (!hasAnyPlayableCandidateOutsideCooldown()) {
-                                    if (stopWhenExhausted) stop(manual = false)
-                                    return
-                                }
-                            }
-                            return@repeat
-                        }
-                    }
-                } catch (t: Throwable) {
-                    inFlightNextTrack = null
-                    throw t
-                }
-
-                if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) {
-                    inFlightNextTrack = null
-                    requeueIfUserTrack(next)
-                    return
-                }
-
-                currentTrackSource = next.source
-                currentTrackEnqueuedBy = if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) next.enqueuedBy else null
-                val playResult = try {
-                    playInternal(
-                        resolvedTrack.track,
-                        resolvedTrack.playback,
-                        fromAutoplay = next.source == TrackQueue.NextTrack.Source.AUTOPLAY,
-                    )
-                } finally {
+            } catch (t: Throwable) {
+                synchronized(stateLock) {
                     inFlightNextTrack = null
                 }
-                when (playResult) {
-                    PlayInternalResult.Started -> {
-                        synchronized(advanceLock) {
-                            if (advancingGeneration == generation) {
-                                advancingGeneration = null
-                            }
-                        }
-                        return
-                    }
-                    is PlayInternalResult.Failed -> {
-                        currentTrackSource = null
-                        currentTrackEnqueuedBy = null
-                        notifyUserQueueTrackSkipped(next, playResult.reason)
+                throw t
+            }
+
+            if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) {
+                synchronized(stateLock) {
+                    inFlightNextTrack = null
+                }
+                requeueIfUserTrack(next)
+                return false
+            }
+
+            val playResult = try {
+                playInternal(
+                    track = resolvedTrack.track,
+                    playback = resolvedTrack.playback,
+                    fromAutoplay = next.source == TrackQueue.NextTrack.Source.AUTOPLAY,
+                    trackSource = next.source,
+                    enqueuedBy = if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) next.enqueuedBy else null,
+                    clearAdvancingGeneration = generation,
+                    clearInFlight = true,
+                )
+            } finally {
+                synchronized(stateLock) {
+                    if (inFlightNextTrack === next) {
+                        inFlightNextTrack = null
                     }
                 }
             }
-
-            logger.warn("Failed to start a playable track after {} attempt(s).", MAX_START_ATTEMPTS)
-            if (stopWhenExhausted) stop(manual = false)
-        } finally {
-            // Re-insert any deferred user tracks from cooled-down sources in original FIFO order.
-            for (deferred in deferredRateLimitedUserTracks.asReversed()) {
-                requeueIfUserTrack(deferred)
+            when (playResult) {
+                PlayInternalResult.Started -> return true
+                is PlayInternalResult.Failed -> notifyUserQueueTrackSkipped(next, playResult.reason)
             }
         }
+
+        logger.warn("Failed to start a playable track after {} attempt(s).", MAX_START_ATTEMPTS)
+        if (stopWhenExhausted) stop(manual = false)
+        return false
+    }
+
+    private fun stop(manual: Boolean) {
+        var stoppedTrack: TrackInfo? = null
+        commitAndPublish {
+            cancelPendingAutoResumeLocked()
+            cancelRecoveryJobLocked()
+            if (manual) {
+                autoStartPolicy = AutoStartPolicy.BLOCKED_BY_MANUAL_STOP
+                startGeneration += 1
+                advancingGeneration = null
+            } else {
+                autoStartPolicy = AutoStartPolicy.ALLOWED
+            }
+            val track = currentContext?.track ?: return@commitAndPublish null
+            cancelAdvanceJobLocked()
+            isAutoPaused = false
+            currentContext = null
+            currentTrackSource = null
+            currentTrackEnqueuedBy = null
+            inFlightNextTrack = null
+            refreshDeadline = RefreshDeadline.None
+            stoppedTrack = track
+            val msg = StateUpdate(
+                state = PlaybackStateProto.STOPPED,
+                position_ms = 0L,
+                position_anchor_server_monotonic = 0L,
+            ).encode()
+            return@commitAndPublish {
+                broadcast(PacketIds.STATE_UPDATE, msg)
+                eventBus.fire(OnPlaybackStopped(track, manual))
+            }
+        }
+        val track = stoppedTrack ?: return
+        logger.info(
+            "Playback stopped: source={} id={} title='{}' manual={}",
+            track.sourceId.orEmpty(),
+            track.id,
+            track.title,
+            manual,
+        )
+    }
+
+    private fun refreshCurrentPlaybackIfDue(reason: String): TrackContext? {
+        val candidate = synchronized(stateLock) { currentRefreshCandidateLocked() } ?: return null
+        if (!resolver.isRefreshDue(candidate.context, candidate.deadline)) return candidate.context
+        return runBlocking { refreshCurrentPlaybackIfDueSuspend(reason) }
+    }
+
+    private suspend fun refreshCurrentPlaybackIfDueSuspend(reason: String): TrackContext? =
+        resolver.refreshSerialized(
+            reason = reason,
+            readCandidate = { synchronized(stateLock) { currentRefreshCandidateLocked() } },
+            onApplied = { expectedSessionId, outcome ->
+                // Hard lock-ordering rule: never call drainPublications() or acquire publishLock here.
+                synchronized(stateLock) {
+                    val live = currentContext ?: return@synchronized null
+                    if (currentTrackSessionIdLocked() != expectedSessionId) return@synchronized live
+                    when (outcome) {
+                        is RefreshApplyOutcome.Updated -> {
+                            val updated = live.copy(track = outcome.track, playback = outcome.playback)
+                            currentContext = updated
+                            refreshDeadline = resolver.deadlineForFresh(outcome.playback)
+                            updated
+                        }
+
+                        is RefreshApplyOutcome.Failed -> {
+                            refreshDeadline = resolver.deadlineForFailure(
+                                previousDeadline = refreshDeadline,
+                                rateLimited = outcome.rateLimited,
+                                sourceId = outcome.sourceId,
+                            )
+                            live
+                        }
+                    }
+                }
+            },
+        )
+
+    private fun currentRefreshCandidateLocked(): RefreshCandidate? {
+        val ctx = currentContext ?: return null
+        return RefreshCandidate(
+            trackSessionId = currentTrackSessionIdLocked(),
+            context = ctx,
+            deadline = refreshDeadline,
+        )
+    }
+
+    private fun needsPlaybackRefreshNowLocked(allowWhenPaused: Boolean): Boolean {
+        val ctx = currentContext ?: return false
+        if (ctx.state is PlaybackState.Stopped) return false
+        if (!allowWhenPaused && ctx.state is PlaybackState.Paused) return false
+        return resolver.isRefreshDue(ctx, refreshDeadline)
+    }
+
+    private fun canAttemptUserTrack(
+        track: TrackInfo,
+        deferredSourcesThisPass: Set<String> = emptySet(),
+    ): Boolean {
+        val sourceId = track.sourceId ?: return true
+        if (sourceId in deferredSourcesThisPass) return false
+        if (!upstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) return true
+        return resolver.peekCached(track) != null
+    }
+
+    private fun currentTrackSessionIdLocked(): Long =
+        if (currentContext == null) 0L else startGeneration
+
+    private fun allowAutoStartLocked() {
+        autoStartPolicy = AutoStartPolicy.ALLOWED
+        startGeneration += 1
+        advancingGeneration = null
+    }
+
+    private fun canContinueStart(
+        generation: Long,
+        requireAutoStartPermission: Boolean,
+        startingFromStopped: Boolean,
+    ): Boolean = synchronized(stateLock) {
+        startGeneration == generation &&
+            (!requireAutoStartPermission || autoStartPolicy == AutoStartPolicy.ALLOWED) &&
+            (!startingFromStopped || currentContext == null)
+    }
+
+    private fun requeueIfUserTrack(next: TrackQueue.NextTrack) {
+        if (next.source != TrackQueue.NextTrack.Source.USER_QUEUE) return
+        val entryId = next.track.queueEntryId
+        if (entryId != null) {
+            if (queue.containsQueueEntryId(entryId)) return
+        } else if (queue.containsUserTrack(next.track)) {
+            return
+        }
+        queue.requeueUserFront(next.track, next.enqueuedBy)
     }
 
     private fun ensureTrackAvailable(track: TrackInfo) {
@@ -1290,106 +1372,29 @@ class ServerPlaybackController(
         }
     }
 
-    /**
-     * Skip the current track only when its stable identity matches [sourceId] and [trackId].
-     *
-     * Used by exact-track moderation flows after queue removal has already been attempted.
-     */
-    fun skipIfCurrentTrackMatches(sourceId: String, trackId: String): Boolean {
-        val current = currentContext?.track ?: return false
-        if (current.sourceId != sourceId || current.id != trackId) return false
-        skip()
-        return true
-    }
-
-    private fun broadcast(packetId: PacketId, payload: ByteArray) {
-        try {
-            this.channel.sendToAllClients(packetId, payload)
-        } catch (e: Exception) {
-            logger.error("Failed to broadcast packet {}: {}", packetId, e.message, e)
-        }
-    }
-
-    private fun stop(manual: Boolean) {
-        val stopped = synchronized(playbackStateLock) {
-            cancelPendingAutoResumeLocked()
-            val track = currentContext?.track ?: return@synchronized null
-            cancelAdvanceJob()
-            isAutoPaused = false
-            if (manual) {
-                autoStartPolicy = AutoStartPolicy.BLOCKED_BY_MANUAL_STOP
-                startGeneration += 1
-                synchronized(advanceLock) {
-                    advancingGeneration = null
-                }
-            } else {
-                autoStartPolicy = AutoStartPolicy.ALLOWED
-            }
-            currentContext = null
-            currentTrackSource = null
-            currentTrackEnqueuedBy = null
-            inFlightNextTrack = null
-            clearCurrentPlaybackRefreshState()
-            track to nextPublishVersionLocked()
-        } ?: return
-        val (stoppedTrack, publishVersion) = stopped
-        val msg = StateUpdate(
-            state = PlaybackStateProto.STOPPED,
-            position_ms = 0L,
-            position_anchor_server_monotonic = 0L,
-        )
-        publishIfLatest(publishVersion) {
-            broadcast(PacketIds.STATE_UPDATE, msg.encode())
-            eventBus.fire(OnPlaybackStopped(stoppedTrack, manual))
-        }
-        logger.info(
-            "Playback stopped: source={} id={} title='{}' manual={}",
-            stoppedTrack.sourceId.orEmpty(),
-            stoppedTrack.id,
-            stoppedTrack.title,
-            manual,
-        )
-    }
-
-    private fun allowAutoStart() {
-        synchronized(playbackStateLock) {
-            allowAutoStartLocked()
-        }
-    }
-
-    private fun allowAutoStartLocked() {
-        autoStartPolicy = AutoStartPolicy.ALLOWED
-        startGeneration += 1
-        synchronized(advanceLock) {
-            advancingGeneration = null
-        }
-    }
-
-    private fun canContinueStart(
-        generation: Long,
-        requireAutoStartPermission: Boolean,
-        startingFromStopped: Boolean,
-    ): Boolean =
-        startGeneration == generation &&
-                (!requireAutoStartPermission || autoStartPolicy == AutoStartPolicy.ALLOWED) &&
-                (!startingFromStopped || currentContext == null)
-
-    private fun requeueIfUserTrack(next: TrackQueue.NextTrack) {
-        if (next.source != TrackQueue.NextTrack.Source.USER_QUEUE) return
-        if (queue.containsUserTrack(next.track)) return
-        queue.requeueUserFront(next.track, next.enqueuedBy)
-    }
-
     private fun isCurrentTrack(track: TrackInfo): Boolean =
-        currentContext?.track?.matchesQueueIdentity(track) == true
+        synchronized(stateLock) { currentContext?.track?.matchesQueueIdentity(track) == true }
 
     private fun notifyUserQueueTrackSkipped(next: TrackQueue.NextTrack, reason: LocalizedText?) {
         if (next.source != TrackQueue.NextTrack.Source.USER_QUEUE) return
         onUserQueueTrackSkipped?.invoke(next.track, reason)
     }
 
-    private fun scheduleAdvance(track: TrackInfo, positionMs: Long, startDelayMs: Long = 0L) {
-        cancelAdvanceJob()
+    private fun notifyUserQueueTrackDeferred(next: TrackQueue.NextTrack, reason: LocalizedText?) {
+        if (next.source != TrackQueue.NextTrack.Source.USER_QUEUE) return
+        onUserQueueTrackDeferred?.invoke(next.track, reason)
+    }
+
+    private fun broadcast(packetId: PacketId, payload: ByteArray) {
+        try {
+            channel.sendToAllClients(packetId, payload)
+        } catch (e: Exception) {
+            logger.error("Failed to broadcast packet {}: {}", packetId, e.message, e)
+        }
+    }
+
+    private fun scheduleAdvanceLocked(track: TrackInfo, positionMs: Long, startDelayMs: Long = 0L) {
+        cancelAdvanceJobLocked()
         if (track.durationMs <= 0L) return
 
         val remainingMs = (track.durationMs - positionMs).coerceAtLeast(0L) + startDelayMs
@@ -1405,7 +1410,7 @@ class ServerPlaybackController(
         }
     }
 
-    private fun cancelAdvanceJob() {
+    private fun cancelAdvanceJobLocked() {
         advanceJob?.cancel()
         advanceJob = null
     }
@@ -1416,239 +1421,9 @@ class ServerPlaybackController(
         autoResumeJob = null
     }
 
-    private fun nextPublishVersionLocked(): Long {
-        statePublishVersion += 1L
-        return statePublishVersion
-    }
-
-    /**
-     * Serializes packet broadcasts and EventBus delivery across threads while dropping stale
-     * publications that were already superseded by a newer state transition under [playbackStateLock].
-     */
-    private inline fun publishIfLatest(expectedVersion: Long, block: () -> Unit) {
-        synchronized(publishLock) {
-            if (statePublishVersion != expectedVersion) return
-            block()
-        }
-    }
-
-    private fun refreshCurrentPlaybackIfDue(reason: String): TrackContext? {
-        val ctx = currentContext ?: return null
-        if (!canRefreshCurrentPlayback(ctx)) return ctx
-        if (isBeforeRefreshDeadline(nanoClock())) return ctx
-        val sourceId = ctx.track.sourceId ?: return ctx
-        if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) return ctx
-        return runBlocking { refreshCurrentPlaybackIfDueSuspend(reason) }
-    }
-
-    private suspend fun refreshCurrentPlaybackIfDueSuspend(reason: String): TrackContext? {
-        val ctx = currentContext ?: return null
-        if (!canRefreshCurrentPlayback(ctx)) return ctx
-        if (isBeforeRefreshDeadline(nanoClock())) return ctx
-        val initialSourceId = ctx.track.sourceId ?: return ctx
-        if (SourceUpstreamGuard.isOpen(initialSourceId, SourceOperationBucket.PLAYBACK)) return ctx
-
-        return playbackRefreshMutex.withLock {
-            val latest = currentContext ?: return@withLock null
-            if (!canRefreshCurrentPlayback(latest)) return@withLock latest
-
-            val now = nanoClock()
-            if (isBeforeRefreshDeadline(now)) return@withLock latest
-            val sourceId = latest.track.sourceId ?: return@withLock latest
-            if (SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) return@withLock latest
-
-            val trackSessionId = currentTrackSessionId
-            val refreshed = resolveTrackForPlayback(
-                track = latest.track,
-                refreshMetadata = false,
-                allowPlaybackCache = false,
-            )
-            val current = currentContext ?: return@withLock null
-            if (currentTrackSessionId != trackSessionId) {
-                return@withLock current
-            }
-
-            when (refreshed) {
-                is UserResult.Success -> {
-                    val refreshedTrack = sanitizeTrackForClient(refreshed.value.track)
-                    val playback = refreshed.value.playback
-                    when (MediaUrlPolicy.evaluate(playback.url, serverOutboundPolicy())) {
-                        MediaUrlPolicyResult.Allow -> {
-                            val updated = synchronized(playbackStateLock) {
-                                val live = currentContext ?: return@synchronized null
-                                if (currentTrackSessionId != trackSessionId) return@synchronized live
-                                val next = live.copy(track = refreshedTrack, playback = playback)
-                                currentContext = next
-                                markCurrentPlaybackFresh(playback)
-                                next
-                            } ?: return@withLock null
-                            logger.debug("Refreshed playback resource for '{}' due to {}.", updated.track.title, reason)
-                            updated
-                        }
-
-                        is MediaUrlPolicyResult.Reject -> {
-                            markCurrentPlaybackRefreshFailed(rateLimited = false, sourceId = sourceId)
-                            logger.warn(
-                                "Keeping existing playback for '{}' because refreshed resource was blocked by server media policy: {}",
-                                current.track.title,
-                                playback.url,
-                            )
-                            current
-                        }
-                    }
-                }
-
-                is UserResult.Error -> {
-                    markCurrentPlaybackRefreshFailed(
-                        rateLimited = SourceUpstreamGuard.isRateLimitMessage(refreshed.message),
-                        sourceId = sourceId,
-                    )
-                    logger.debug(
-                        "Keeping existing playback for '{}' after {} refresh failed: {}",
-                        current.track.title,
-                        reason,
-                        refreshed.message.debugString(),
-                    )
-                    current
-                }
-            }
-        }
-    }
-
-    private fun hasAnyQueuedUserTrackOutsideCooldown(): Boolean =
-        queue.userQueueSnapshot().any { track ->
-            val sid = track.sourceId
-            sid != null && !SourceUpstreamGuard.isOpen(sid, SourceOperationBucket.PLAYBACK)
-        }
-
-    private fun hasAnyPlayableCandidateOutsideCooldown(): Boolean {
-        val queued = queue.userQueueSnapshot()
-        if (queued.isNotEmpty()) {
-            return queued.any { track ->
-                val sid = track.sourceId
-                sid != null && !SourceUpstreamGuard.isOpen(sid, SourceOperationBucket.PLAYBACK)
-            }
-        }
-        return queue.autoplaySupplier != null && hasAnyAvailableAutoplayCandidate()
-    }
-
-    private fun hasAnyAvailableAutoplayCandidate(): Boolean =
-        queue.hasAvailableAutoplaySource?.invoke()
-            ?: PluginManager.musicSourceSnapshot().any { source ->
-                source.supportsAutoplay && !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
-            }
-
-    private fun lookupCachedPlaybackResolution(key: PlaybackCacheKey): PlaybackResolution? {
-        val nowEpochMs = epochMillisClock()
-        synchronized(playbackCacheLock) {
-            val cached = playbackResolutionCache[key] ?: return null
-            if (nowEpochMs < cached.refreshAtEpochMs) {
-                return cached.resolution
-            }
-            playbackResolutionCache.remove(key)
-            return null
-        }
-    }
-
-    private fun cachePlaybackResolutionIfEligible(
-        key: PlaybackCacheKey,
-        resolution: PlaybackResolution,
-        expectedCacheGeneration: Long,
-    ) {
-        val url = resolution.playback.url
-        if (url.isBlank()) return
-        if (MediaUrlPolicy.evaluate(url, serverOutboundPolicy()) !is MediaUrlPolicyResult.Allow) return
-        val expiresAtEpochMs = resolution.playback.expiresAtEpochMs ?: return
-        val nowEpochMs = epochMillisClock()
-        val remainingMs = expiresAtEpochMs - nowEpochMs
-        if (remainingMs <= 0L) return
-        val marginMs = computePreExpiryMarginMs(remainingMs)
-        val refreshAtEpochMs = expiresAtEpochMs - marginMs
-        if (refreshAtEpochMs <= nowEpochMs) return
-        synchronized(playbackCacheLock) {
-            // Drop stale in-flight resolutions that started before a config reload invalidated the cache.
-            if (playbackCacheGeneration != expectedCacheGeneration) return
-            playbackResolutionCache[key] = CachedPlaybackResolution(
-                resolution = resolution,
-                refreshAtEpochMs = refreshAtEpochMs,
-            )
-        }
-    }
-
-    private fun computePreExpiryMarginMs(remainingMs: Long): Long {
-        if (remainingMs <= 0L) return 0L
-        val configuredMargin = playbackRefreshPreExpiryMarginMs.coerceAtLeast(0L)
-        return minOf(configuredMargin, remainingMs / 4L)
-    }
-
-    private fun canRefreshCurrentPlayback(ctx: TrackContext): Boolean =
-        !ctx.playback.neverExpires && ctx.track.sourceId != null && ctx.track.id.isNotBlank()
-
-    private fun isBeforeRefreshDeadline(nowNanos: Long): Boolean {
-        if (currentPlaybackNeverExpires) return true
-        if (!hasPlaybackRefreshDeadline) return false
-        return currentPlaybackRefreshNotBeforeNanos - nowNanos > 0L
-    }
-
-    private fun markCurrentPlaybackFresh(
-        playback: PlaybackResource,
-        nowNanos: Long = nanoClock(),
-        nowEpochMs: Long = epochMillisClock(),
-    ) {
-        consecutiveRefreshFailures = 0
-        if (playback.neverExpires) {
-            currentPlaybackNeverExpires = true
-            hasPlaybackRefreshDeadline = false
-            return
-        }
-        currentPlaybackNeverExpires = false
-        currentPlaybackRefreshNotBeforeNanos = when {
-            playback.expiresAtEpochMs != null -> {
-                val remainingMs = (playback.expiresAtEpochMs!! - nowEpochMs).coerceAtLeast(0L)
-                val freshForMs = (remainingMs - computePreExpiryMarginMs(remainingMs)).coerceAtLeast(0L)
-                addClampedNanos(nowNanos, freshForMs)
-            }
-            else -> addClampedDeltaNanos(nowNanos, playbackRefreshCooldownNanos)
-        }
-        hasPlaybackRefreshDeadline = true
-    }
-
-    private fun addClampedNanos(nowNanos: Long, deltaMs: Long): Long {
-        val clampedMs = deltaMs.coerceIn(0L, MAX_DEADLINE_SPAN_MS)
-        return nowNanos + clampedMs * 1_000_000L
-    }
-
-    private fun addClampedDeltaNanos(nowNanos: Long, deltaNanos: Long): Long {
-        val clamped = deltaNanos.coerceIn(0L, MAX_DEADLINE_SPAN_NANOS)
-        return nowNanos + clamped
-    }
-
-    private fun markCurrentPlaybackRefreshFailed(
-        rateLimited: Boolean,
-        sourceId: String?,
-        nowNanos: Long = nanoClock(),
-    ) {
-        consecutiveRefreshFailures = (consecutiveRefreshFailures + 1).coerceAtMost(10)
-        val backoffNanos = if (rateLimited && sourceId != null) {
-            val breakerNanos = SourceUpstreamGuard.remainingCooldownMs(sourceId, SourceOperationBucket.PLAYBACK, nowNanos) * 1_000_000L
-            maxOf(breakerNanos, playbackRefreshFailureBackoffNanos)
-        } else {
-            val shift = (consecutiveRefreshFailures - 1).coerceIn(0, 4)
-            val base = playbackRefreshFailureBackoffNanos.coerceAtLeast(0L)
-            val max = maxOf(base, DEFAULT_PLAYBACK_REFRESH_MAX_FAILURE_BACKOFF_MS * 1_000_000L)
-            val scaled = if (base > Long.MAX_VALUE / (1L shl shift)) Long.MAX_VALUE else base * (1L shl shift)
-            scaled.coerceAtMost(max)
-        }
-        currentPlaybackNeverExpires = false
-        currentPlaybackRefreshNotBeforeNanos = addClampedDeltaNanos(nowNanos, backoffNanos)
-        hasPlaybackRefreshDeadline = true
-    }
-
-    private fun clearCurrentPlaybackRefreshState() {
-        currentPlaybackRefreshNotBeforeNanos = 0L
-        hasPlaybackRefreshDeadline = false
-        currentPlaybackNeverExpires = false
-        consecutiveRefreshFailures = 0
+    private fun cancelRecoveryJobLocked() {
+        recoveryJob?.cancel()
+        recoveryJob = null
     }
 
     private fun normalizePosition(positionMs: Long, durationMs: Long): Long {
@@ -1704,23 +1479,6 @@ class ServerPlaybackController(
         else -> PlaybackStateProto.STOPPED
     }
 
-    private fun sanitizeTrackForClient(track: TrackInfo): TrackInfo =
-        track.copy { coverUrl = sanitizeCoverUrl(track.coverUrl) }
-
-    private fun sanitizeCoverUrl(coverUrl: String?): String? {
-        val url = coverUrl?.takeIf { it.isNotBlank() } ?: return null
-        return when (MediaUrlPolicy.evaluate(url, serverOutboundPolicy())) {
-            MediaUrlPolicyResult.Allow -> url
-            is MediaUrlPolicyResult.Reject -> {
-                logger.debug("Dropping cover URL blocked by server media policy: {}", url)
-                null
-            }
-        }
-    }
-
-    private fun serverOutboundPolicy(): MediaUrlAccessPolicy =
-        MediaPolicyProfiles.sharedMediaFirewall()
-
     private enum class AutoStartPolicy {
         ALLOWED,
         BLOCKED_BY_MANUAL_STOP,
@@ -1734,50 +1492,25 @@ class ServerPlaybackController(
         ) : PlayInternalResult
     }
 
-    private data class PlaybackCacheKey(
-        val sourceId: String,
-        val trackId: String,
+    private data class TrackOwnershipSnapshot(
+        val inFlight: TrackQueue.NextTrack?,
+        val current: TrackContext?,
+        val source: TrackQueue.NextTrack.Source?,
+        val enqueuedBy: UUID?,
     )
 
-    private data class CachedPlaybackResolution(
-        val resolution: PlaybackResolution,
-        val refreshAtEpochMs: Long,
-    )
-
-    private data class ResolvedPlayback(
+    private data class SeekLogInfo(
         val track: TrackInfo,
-        val playback: PlaybackResource,
-    )
-
-    private data class ResumedTransition(
-        val track: TrackInfo,
-        val playback: PlaybackResource,
-        val positionMs: Long,
-        val anchorServerMonotonic: Long,
-        val publishVersion: Long,
-    )
-
-    private data class SeekTransition(
-        val track: TrackInfo,
-        val playback: PlaybackResource,
         val normalizedPositionMs: Long,
         val isPlaying: Boolean,
-        val anchorServerMonotonic: Long,
-        val publishVersion: Long,
     )
 
     private companion object {
         /** Buffer time in nanoseconds before playback starts. Gives clients time to pre-buffer. */
         const val BUFFER_NS = 2_000_000_000L // 2 seconds
         const val MAX_START_ATTEMPTS = 16
-        const val MAX_PLAYBACK_CACHE_ENTRIES = 256
-        const val DEFAULT_PLAYBACK_REFRESH_COOLDOWN_MS = 600_000L
-        const val DEFAULT_PLAYBACK_REFRESH_FAILURE_BACKOFF_MS = 30_000L
-        const val DEFAULT_PLAYBACK_REFRESH_MAX_FAILURE_BACKOFF_MS = 300_000L
-        const val DEFAULT_PRE_EXPIRY_MARGIN_MS = 120_000L
-        /** Half of signed Long range (~146 years) so wrap-safe deadline subtraction stays positive. */
-        const val MAX_DEADLINE_SPAN_NANOS = Long.MAX_VALUE / 2L
-        const val MAX_DEADLINE_SPAN_MS = MAX_DEADLINE_SPAN_NANOS / 1_000_000L
+        const val DEFAULT_MIN_RECOVERY_DELAY_MS = 1_000L
+        const val DEFAULT_RECOVERY_BUFFER_MS = 200L
     }
 }
 
@@ -1895,7 +1628,7 @@ private fun ArtistInfoProto.toApi(): ArtistInfo = ArtistInfo(
     name = name,
 )
 
-/** Convert proto [PlaybackResourceProto] to API [PlaybackResource]. */
+/** Convert API [PlaybackResourceProto] to API [PlaybackResource]. */
 fun PlaybackResourceProto.toApi(): PlaybackResource {
     val proto = this
     return PlaybackResource(proto.url) { headers = proto.headers }

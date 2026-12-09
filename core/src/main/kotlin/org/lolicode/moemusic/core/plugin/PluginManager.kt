@@ -107,6 +107,9 @@ object PluginManager {
     private val serverRuntimeContexts = LinkedHashMap<String, ServerRuntimeContextImpl>()
     private val serverSessionContexts = LinkedHashMap<String, ServerSessionContextImpl>()
     private val configChangeListeners = LinkedHashMap<String, MutableList<(Any) -> Unit>>()
+
+    @Volatile
+    internal var onPluginConfigChangedHook: ((String) -> Unit)? = null
     private val musicSourceRegistrations = LinkedHashMap<String, MusicSourceRegistration>()
     private val pluginClassLoaders = mutableListOf<Closeable>()
 
@@ -307,6 +310,7 @@ object PluginManager {
         serverRuntimeContexts.clear()
         serverSessionContexts.clear()
         configChangeListeners.clear()
+        onPluginConfigChangedHook = null
         musicSourceRegistrations.clear()
         musicSources.clear()
         eventBus.clear()
@@ -378,7 +382,14 @@ object PluginManager {
     }
 
     /** Notify listeners that [pluginId]'s config changed. Returns the listener count. */
-    fun notifyConfigChanged(pluginId: String, value: Any): Int {
+    fun notifyConfigChanged(pluginId: String, value: Any): Int =
+        notifyConfigChangedInternal(pluginId, value, notifyRuntimeHook = true)
+
+    private fun notifyConfigChangedInternal(
+        pluginId: String,
+        value: Any,
+        notifyRuntimeHook: Boolean,
+    ): Int {
         val listeners = configChangeListeners[pluginId].orEmpty()
         listeners.forEach { listener ->
             runSafe(pluginId, "onConfigChanged") { listener(value) }
@@ -387,6 +398,9 @@ object PluginManager {
         musicSourceRegistrations.values
             .filter { it.pluginId == pluginId }
             .forEach { SourceUpstreamGuard.clearSource(it.source.id) }
+        if (notifyRuntimeHook) {
+            onPluginConfigChangedHook?.invoke(pluginId)
+        }
         return listeners.size
     }
 
@@ -405,7 +419,7 @@ object PluginManager {
             processedPluginIds += plugin.id
             try {
                 val value = PluginConfigIO.loadAnyStrict(file, spec)
-                if (notifyConfigChanged(plugin.id, value) > 0) {
+                if (notifyConfigChangedInternal(plugin.id, value, notifyRuntimeHook = false) > 0) {
                     notifiedPluginIds += plugin.id
                 }
             } catch (e: Exception) {

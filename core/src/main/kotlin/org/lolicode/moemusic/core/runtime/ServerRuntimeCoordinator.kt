@@ -37,6 +37,7 @@ import java.nio.file.Path
 
 interface ServerRuntimeAdapter {
     fun onUserQueueTrackSkipped(track: TrackInfo, reason: LocalizedText?) {}
+    fun onUserQueueTrackDeferred(track: TrackInfo, reason: LocalizedText?) {}
     fun onTrackSubmitted(track: TrackInfo, result: TrackAddResult) {}
     fun onServerSessionCleared() {}
 }
@@ -246,6 +247,10 @@ object ServerRuntimeCoordinator {
             queue = queue,
             onUserQueueTrackSkipped = runtimeAdapter::onUserQueueTrackSkipped,
             onTrackSubmitted = runtimeAdapter::onTrackSubmitted,
+            onUserQueueTrackDeferred = runtimeAdapter::onUserQueueTrackDeferred,
+            hasAudience = {
+                ::playbackAudienceLeaseCoordinator.isInitialized && playbackAudienceLeaseCoordinator.hasAudience()
+            },
         )
         trackSubmissionService = TrackSubmissionService(playbackController)
         requestRateLimiter = RequestRateLimiter()
@@ -258,6 +263,19 @@ object ServerRuntimeCoordinator {
                 }
             },
         )
+        PluginManager.onPluginConfigChangedHook = {
+            if (serverRuntimeInitialized &&
+                ::playbackAudienceLeaseCoordinator.isInitialized &&
+                playbackAudienceLeaseCoordinator.hasAudience()
+            ) {
+                if (::autoplayManager.isInitialized) {
+                    autoplayManager.ensureInitialFetchTriggered()
+                }
+                if (::playbackController.isInitialized) {
+                    playbackController.startNextIfStopped()
+                }
+            }
+        }
         val pluginServices = pluginServicesFactory(playbackController, trackSubmissionService, requestRateLimiter)
         permissionService = pluginServices.permissionService
         userActionService = pluginServices.userActionService
@@ -298,11 +316,17 @@ object ServerRuntimeCoordinator {
         autoplayManager.initialize(
             queue = queue,
             sources = PluginManager.musicSources,
-        ) {
-            if (playbackAudienceLeaseCoordinator.hasAudience()) {
-                playbackController.startNextIfStopped()
-            }
-        }
+            onTracksAvailable = {
+                if (playbackAudienceLeaseCoordinator.hasAudience()) {
+                    playbackController.startNextIfStopped()
+                }
+            },
+            onRefetchEmpty = {
+                if (playbackAudienceLeaseCoordinator.hasAudience()) {
+                    playbackController.scheduleRecoveryIfNeeded()
+                }
+            },
+        )
         autoplayConfig = config
     }
 
@@ -328,6 +352,7 @@ object ServerRuntimeCoordinator {
         }
         if (::playbackController.isInitialized) {
             playbackController.autoPause()
+            playbackController.cancelBackgroundJobs()
         }
     }
 
@@ -339,6 +364,7 @@ object ServerRuntimeCoordinator {
             autoplayManager.close()
         }
         if (::playbackController.isInitialized) {
+            playbackController.cancelBackgroundJobs()
             playbackController.clearPlaybackCache()
         }
         SourceUpstreamGuard.clear()

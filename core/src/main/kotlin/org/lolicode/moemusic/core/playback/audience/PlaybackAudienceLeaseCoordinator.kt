@@ -2,43 +2,55 @@ package org.lolicode.moemusic.core.playback.audience
 
 import org.lolicode.moemusic.api.plugin.PlaybackAudienceLease
 import org.lolicode.moemusic.core.playback.ServerPlaybackController
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Coordinates session-scoped audience leases from native MoeMusic clients and compatibility
  * plugins that proxy playback to other client implementations.
+ *
+ * Thread-safe: internal lease state is guarded by [lock], while controller callbacks run outside
+ * [lock] to avoid lock-ordering cycles.
  */
 internal class PlaybackAudienceLeaseCoordinator(
     private val playbackController: ServerPlaybackController,
     private val onFirstAudience: (() -> Unit)? = null,
 ) {
 
+    private val lock = Any()
     private var sessionGeneration: Long = 0L
     private var sessionActive: Boolean = false
     private var nextToken: Long = 1L
     private val heldLeases: LinkedHashMap<Long, String> = linkedMapOf()
 
     fun beginSession() {
-        sessionGeneration += 1
-        sessionActive = true
-        heldLeases.clear()
+        synchronized(lock) {
+            sessionGeneration += 1
+            sessionActive = true
+            heldLeases.clear()
+        }
     }
 
     fun clearSession() {
-        sessionActive = false
-        heldLeases.clear()
+        synchronized(lock) {
+            sessionActive = false
+            heldLeases.clear()
+        }
     }
 
-    fun hasAudience(): Boolean = heldLeases.isNotEmpty()
+    fun hasAudience(): Boolean = synchronized(lock) { heldLeases.isNotEmpty() }
 
     fun acquire(owner: String): PlaybackAudienceLease {
         assert(owner.isNotBlank()) { "Lease owner must be a non-blank string." }
-        check(sessionActive) {
-            "Playback audience leases are only available during an active server session."
+        val (token, generation, firstAudience) = synchronized(lock) {
+            check(sessionActive) {
+                "Playback audience leases are only available during an active server session."
+            }
+            val assignedToken = nextToken++
+            val currentGeneration = sessionGeneration
+            val wasEmpty = heldLeases.isEmpty()
+            heldLeases[assignedToken] = owner
+            Triple(assignedToken, currentGeneration, wasEmpty)
         }
-        val token = nextToken++
-        val generation = sessionGeneration
-        val firstAudience = heldLeases.isEmpty()
-        heldLeases[token] = owner
         if (firstAudience) {
             onFirstAudience?.invoke()
             playbackController.autoResume()
@@ -48,9 +60,12 @@ internal class PlaybackAudienceLeaseCoordinator(
     }
 
     private fun release(token: Long, generation: Long) {
-        if (!sessionActive || generation != sessionGeneration) return
-        if (heldLeases.remove(token) == null) return
-        if (heldLeases.isEmpty()) {
+        val becameEmpty = synchronized(lock) {
+            if (!sessionActive || generation != sessionGeneration) return
+            if (heldLeases.remove(token) == null) return
+            heldLeases.isEmpty()
+        }
+        if (becameEmpty) {
             playbackController.autoPause()
         }
     }
@@ -60,11 +75,10 @@ internal class PlaybackAudienceLeaseCoordinator(
         private val generation: Long,
     ) : PlaybackAudienceLease {
 
-        private var released: Boolean = false
+        private val released = AtomicBoolean(false)
 
         override fun release() {
-            if (released) return
-            released = true
+            if (!released.compareAndSet(false, true)) return
             this@PlaybackAudienceLeaseCoordinator.release(token, generation)
         }
     }

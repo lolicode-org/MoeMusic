@@ -170,6 +170,8 @@
   "action.moemusic.playback.vote_click": "Click to support skipping.",
   "action.moemusic.playback.queue_track_skipped": "Playback failed and was skipped: \"%1$s\".",
   "action.moemusic.playback.queue_track_skipped_reason": "Playback failed and was skipped: \"%1$s\" (%2$s).",
+  "action.moemusic.playback.queue_track_deferred": "Source temporarily rate-limited; \"%1$s\" remains queued until recovery.",
+  "action.moemusic.playback.queue_track_deferred_reason": "Source temporarily rate-limited; \"%1$s\" remains queued until recovery (%2$s).",
   "action.moemusic.playback.stopped": "Playback stopped.",
   "action.moemusic.identifier.resolving": "Finding track…",
   "action.moemusic.track.lookup": "Looking up track…",

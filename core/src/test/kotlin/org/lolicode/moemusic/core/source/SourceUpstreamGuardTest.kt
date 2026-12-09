@@ -128,4 +128,22 @@ class SourceUpstreamGuardTest {
         assertEquals("from-follower", follower.await())
         assertEquals(2, executions.get())
     }
+
+    @Test
+    fun `separate SourceUpstreamGuard instances stay isolated and compute minRemainingCooldownMs`() {
+        val now = AtomicLong(5_000_000_000L)
+        val guardA = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 10_000L, maxCooldownMs = 60_000L)
+        val guardB = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 30_000L, maxCooldownMs = 60_000L)
+
+        guardA.recordRateLimit("bili", SourceOperationBucket.PLAYBACK)
+        now.addAndGet(4_000_000_000L)
+        guardA.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK)
+
+        assertTrue(guardA.isOpen("bili", SourceOperationBucket.PLAYBACK))
+        assertFalse(guardB.isOpen("bili", SourceOperationBucket.PLAYBACK))
+        assertEquals(
+            6_000L,
+            guardA.minRemainingCooldownMs(listOf("bili", "ncm", "healthy"), SourceOperationBucket.PLAYBACK),
+        )
+    }
 }

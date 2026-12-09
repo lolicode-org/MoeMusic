@@ -170,6 +170,8 @@
   "action.moemusic.playback.vote_click": "点击以支持切歌。",
   "action.moemusic.playback.queue_track_skipped": "播放失败，已跳过：“%1$s”。",
   "action.moemusic.playback.queue_track_skipped_reason": "播放失败，已跳过：“%1$s”（%2$s）。",
+  "action.moemusic.playback.queue_track_deferred": "音源暂时限流，曲目“%1$s”已保留在队列中等待恢复。",
+  "action.moemusic.playback.queue_track_deferred_reason": "音源暂时限流，曲目“%1$s”已保留在队列中等待恢复（%2$s）。",
   "action.moemusic.playback.stopped": "播放已停止。",
   "action.moemusic.identifier.resolving": "正在查找曲目…",
   "action.moemusic.track.lookup": "正在查找曲目…",

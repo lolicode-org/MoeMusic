@@ -65,6 +65,14 @@ class TrackQueue {
     @Volatile
     internal var hasAvailableAutoplaySource: (() -> Boolean)? = null
 
+    /**
+     * Optional probe installed by [org.lolicode.moemusic.core.playback.autoplay.AutoplayManager]
+     * reporting the shortest delay (in ms) until an autoplay retry/refetch can be attempted,
+     * or `null` when autoplay is disabled, currently refetching, or has no autoplay-capable sources.
+     */
+    @Volatile
+    internal var nextAutoplayRetryDelayMs: (() -> Long?)? = null
+
     /** Add a track to the user-submitted queue (highest priority). */
     fun enqueueUser(track: TrackInfo, enqueuedBy: UUID? = null) {
         synchronized(queueLock) {
@@ -102,18 +110,47 @@ class TrackQueue {
      *
      * Priority: user queue → [autoplaySupplier].
      */
-    fun nextTrack(onPopped: ((NextTrack) -> Unit)? = null): NextTrack? {
+    fun nextTrack(onPopped: ((NextTrack) -> Unit)? = null): NextTrack? =
+        nextTrackWhere(canPickUserTrack = { true }, onPopped = onPopped)
+
+    /**
+     * Atomically selects and removes the first pending user track matching [canPickUserTrack]
+     * without disturbing skipped entries.
+     *
+     * When the user queue has pending entries but none satisfy [canPickUserTrack]:
+     * - if [fallbackToAutoplayWhenUserTracksDeferred] is `false`, returns `null` (preserving strict user-queue priority);
+     * - if `true`, falls back to [autoplaySupplier] while keeping all deferred user tracks intact in FIFO order.
+     *
+     * Locking note: [canPickUserTrack] runs under [queueLock] and must only inspect leaf locks/state
+     * (never call back into [TrackQueue]).
+     */
+    internal fun nextTrackWhere(
+        canPickUserTrack: (TrackInfo) -> Boolean,
+        fallbackToAutoplayWhenUserTracksDeferred: Boolean = false,
+        onPopped: ((NextTrack) -> Unit)? = null,
+    ): NextTrack? {
+        var userQueueEmpty = false
         synchronized(queueLock) {
-            val queued = userQueue.removeFirstOrNull()
-            if (queued != null) {
-                val next = NextTrack(
-                    track = queued.track,
-                    source = NextTrack.Source.USER_QUEUE,
-                    enqueuedBy = queued.enqueuedBy,
-                )
-                onPopped?.invoke(next)
-                return next
+            userQueueEmpty = userQueue.isEmpty()
+            if (!userQueueEmpty) {
+                val iterator = userQueue.iterator()
+                while (iterator.hasNext()) {
+                    val queued = iterator.next()
+                    if (canPickUserTrack(queued.track)) {
+                        iterator.remove()
+                        val next = NextTrack(
+                            track = queued.track,
+                            source = NextTrack.Source.USER_QUEUE,
+                            enqueuedBy = queued.enqueuedBy,
+                        )
+                        onPopped?.invoke(next)
+                        return next
+                    }
+                }
             }
+        }
+        if (!userQueueEmpty && !fallbackToAutoplayWhenUserTracksDeferred) {
+            return null
         }
         val autoplayTrack = autoplaySupplier?.invoke() ?: return null
         val next = NextTrack(
@@ -122,6 +159,16 @@ class TrackQueue {
         )
         onPopped?.invoke(next)
         return next
+    }
+
+    /** True when the user queue contains at least one entry matching [predicate]. */
+    internal fun hasMatchingUserTrack(predicate: (TrackInfo) -> Boolean): Boolean = synchronized(queueLock) {
+        userQueue.any { predicate(it.track) }
+    }
+
+    /** True when a user-queue entry with [queueEntryId] is currently pending. */
+    internal fun containsQueueEntryId(queueEntryId: String): Boolean = synchronized(queueLock) {
+        userQueue.any { it.queueEntryId == queueEntryId }
     }
 
     /** True if the user queue has at least one pending track. */

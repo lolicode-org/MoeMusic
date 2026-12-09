@@ -36,6 +36,9 @@ class AutoplayManager(
 ) {
     private val logger = LoggerFactory.getLogger(AutoplayManager::class.java)
 
+    internal var upstreamGuard: SourceUpstreamGuard = SourceUpstreamGuard.shared
+    internal var nanoClock: () -> Long = System::nanoTime
+
     private val deck: ArrayDeque<TrackInfo> = ArrayDeque()
     @Volatile private var closed: Boolean = false
 
@@ -52,6 +55,8 @@ class AutoplayManager(
     @Volatile private var initialFetchTriggered: Boolean = false
 
     @Volatile private var onTracksAvailableCallback: (() -> Unit)? = null
+
+    @Volatile private var onRefetchEmptyCallback: (() -> Unit)? = null
 
     /**
      * Attaches this manager to [queue] and optionally triggers the initial autoplay-track fetch.
@@ -71,11 +76,27 @@ class AutoplayManager(
         sources: List<MusicSource>,
         onTracksAvailable: (() -> Unit)? = null,
     ) {
+        initialize(
+            queue = queue,
+            sources = sources,
+            onTracksAvailable = onTracksAvailable,
+            onRefetchEmpty = null,
+        )
+    }
+
+    internal fun initialize(
+        queue: TrackQueue,
+        sources: List<MusicSource>,
+        onTracksAvailable: (() -> Unit)? = null,
+        onRefetchEmpty: (() -> Unit)? = null,
+    ) {
         if (closed) return
         if (!config.enabled) {
             queue.autoplaySupplier = null
             queue.hasAvailableAutoplaySource = null
+            queue.nextAutoplayRetryDelayMs = null
             onTracksAvailableCallback = null
+            onRefetchEmptyCallback = null
             configuredSources = emptyList()
             initialFetchTriggered = false
             logger.debug("AutoplayManager: disabled by config.")
@@ -86,8 +107,10 @@ class AutoplayManager(
         configuredSources = snapshot
         initialFetchTriggered = false
         onTracksAvailableCallback = onTracksAvailable
+        onRefetchEmptyCallback = onRefetchEmpty
         queue.autoplaySupplier = { nextAutoplayTrack(snapshot) }
         queue.hasAvailableAutoplaySource = { hasAvailableAutoplaySource() }
+        queue.nextAutoplayRetryDelayMs = { nextRetryDelayMs() }
         if (!deferInitialFetch) {
             ensureInitialFetchTriggered()
         }
@@ -112,6 +135,7 @@ class AutoplayManager(
     fun close() {
         closed = true
         onTracksAvailableCallback = null
+        onRefetchEmptyCallback = null
         configuredSources = emptyList()
         initialFetchTriggered = false
         synchronized(deck) {
@@ -146,7 +170,7 @@ class AutoplayManager(
             for (i in 0 until initialSize) {
                 val candidate = deck.removeFirst()
                 val sourceId = candidate.sourceId
-                if (sourceId == null || !SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
+                if (sourceId == null || !upstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
                     selected = candidate
                     break
                 }
@@ -160,7 +184,7 @@ class AutoplayManager(
                 val hasOtherAvailableSource = sources.any { source ->
                     source.supportsAutoplay &&
                         source.id !in deckSourceIds &&
-                        !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
+                        !upstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
                 }
                 if (hasOtherAvailableSource) {
                     triggerRefetch(sources)
@@ -181,9 +205,52 @@ class AutoplayManager(
         return hasAnyAvailableSource(configuredSources)
     }
 
+    /**
+     * Returns the shortest delay in milliseconds until autoplay can attempt recovery (either when
+     * the shortest playback circuit-breaker cooldown expires or when the empty-refetch throttle
+     * elapses), or `null` when autoplay is disabled, refetching, has no autoplay-capable sources,
+     * or has no bounded backoff to wait on.
+     */
+    internal fun nextRetryDelayMs(nowNanos: Long = nanoClock()): Long? {
+        if (closed || !config.enabled || refetchInProgress.get()) return null
+        val autoplaySources = configuredSources.filter { it.supportsAutoplay }
+        if (autoplaySources.isEmpty()) return null
+
+        val hasNonCooledDeckTrack = synchronized(deck) {
+            deck.any { track ->
+                val sid = track.sourceId
+                sid == null || !upstreamGuard.isOpen(sid, SourceOperationBucket.PLAYBACK, nowNanos)
+            }
+        }
+        if (hasNonCooledDeckTrack) return null
+
+        val cooledSourceIds = autoplaySources
+            .map { it.id }
+            .filter { upstreamGuard.isOpen(it, SourceOperationBucket.PLAYBACK, nowNanos) }
+        val minCooldownMs = upstreamGuard.minRemainingCooldownMs(
+            sourceIds = cooledSourceIds,
+            bucket = SourceOperationBucket.PLAYBACK,
+            nowNanos = nowNanos,
+        )
+
+        val anyAvailableSource = autoplaySources.any { source ->
+            !upstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK, nowNanos)
+        }
+        if (!anyAvailableSource) {
+            return minCooldownMs
+        }
+
+        val throttleRemainingMs = remainingRefetchThrottleMs(nowNanos)
+        return when {
+            throttleRemainingMs != null && minCooldownMs != null -> minOf(throttleRemainingMs, minCooldownMs)
+            throttleRemainingMs != null -> throttleRemainingMs
+            else -> minCooldownMs
+        }
+    }
+
     private fun hasAnyAvailableSource(sources: List<MusicSource>): Boolean =
         sources.any { source ->
-            source.supportsAutoplay && !SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
+            source.supportsAutoplay && !upstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)
         }
 
     private fun triggerRefetch(sources: List<MusicSource>, bypassThrottle: Boolean = false) {
@@ -214,7 +281,7 @@ class AutoplayManager(
             val collected = mutableListOf<TrackInfo>()
             for (source in sources) {
                 if (!source.supportsAutoplay) continue
-                if (SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)) {
+                if (upstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)) {
                     logger.debug(
                         "AutoplayManager: skipping source '{}' during refetch because playback circuit breaker is open.",
                         source.id,
@@ -224,14 +291,14 @@ class AutoplayManager(
                 val tracks = try {
                     val fetched = source.getAutoplayTracks()
                     if (fetched.isNotEmpty()) {
-                        SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
+                        upstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
                     }
                     fetched
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                        SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                        upstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
                     }
                     logger.warn(
                         "AutoplayManager: source '{}' threw during getAutoplayTracks(): {}",
@@ -269,26 +336,41 @@ class AutoplayManager(
             consecutiveEmptyRefetches = (consecutiveEmptyRefetches + 1).coerceAtMost(8)
             logger.error("AutoplayManager: refetch failed: {}", e.message, e)
         } finally {
-            lastRefetchCompletedAtNanos = System.nanoTime()
+            lastRefetchCompletedAtNanos = nanoClock()
             refetchInProgress.set(false)
         }
-        if (collectedAny && !closed) {
+        if (closed) return
+        if (collectedAny) {
             onTracksAvailableCallback?.invoke()
+        } else {
+            onRefetchEmptyCallback?.invoke()
         }
     }
 
-    private fun isRefetchThrottled(nowNanos: Long = System.nanoTime()): Boolean {
-        val lastCompleted = lastRefetchCompletedAtNanos
-        if (lastCompleted == 0L) return false
-        val effectiveIntervalMs = if (consecutiveEmptyRefetches > 0) {
+    private fun effectiveRefetchIntervalMs(): Long =
+        if (consecutiveEmptyRefetches > 0) {
             val shift = (consecutiveEmptyRefetches - 1).coerceIn(0, 4)
             val base = minimumRefetchIntervalMs.coerceAtLeast(0L)
             val max = maxOf(base, DEFAULT_MAX_EMPTY_REFETCH_INTERVAL_MS)
             (base * (1L shl shift)).coerceAtMost(max)
         } else {
-            minimumRefetchIntervalMs
+            minimumRefetchIntervalMs.coerceAtLeast(0L)
         }
-        return nowNanos - lastCompleted < effectiveIntervalMs * 1_000_000L
+
+    private fun remainingRefetchThrottleMs(nowNanos: Long): Long? {
+        val lastCompleted = lastRefetchCompletedAtNanos
+        if (lastCompleted == 0L) return null
+        val intervalMs = effectiveRefetchIntervalMs()
+        if (intervalMs <= 0L) return null
+        val elapsedNanos = (nowNanos - lastCompleted).coerceAtLeast(0L)
+        val remainingNanos = intervalMs * 1_000_000L - elapsedNanos
+        return if (remainingNanos > 0L) (remainingNanos + 999_999L) / 1_000_000L else null
+    }
+
+    private fun isRefetchThrottled(nowNanos: Long = nanoClock()): Boolean {
+        val lastCompleted = lastRefetchCompletedAtNanos
+        if (lastCompleted == 0L) return false
+        return nowNanos - lastCompleted < effectiveRefetchIntervalMs() * 1_000_000L
     }
 
     private companion object {

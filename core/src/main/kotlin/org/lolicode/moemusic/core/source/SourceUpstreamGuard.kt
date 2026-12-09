@@ -21,22 +21,15 @@ internal enum class SourceOperationBucket {
  * Bilibili `-412` captcha triggers on search) cools down searches for that source without
  * interrupting active playback or autoplay from the same source.
  */
-internal object SourceUpstreamGuard {
-
-    internal const val RATE_LIMIT_ERROR_KEY: String = "error.moemusic.source.rate_limit"
-    internal const val DEFAULT_BASE_COOLDOWN_MS: Long = 60_000L
-    internal const val DEFAULT_MAX_COOLDOWN_MS: Long = 600_000L
-
+internal class SourceUpstreamGuard(
+    @Volatile
+    internal var clockNanos: () -> Long = System::nanoTime,
+    @Volatile
+    internal var baseCooldownMs: Long = DEFAULT_BASE_COOLDOWN_MS,
+    @Volatile
+    internal var maxCooldownMs: Long = DEFAULT_MAX_COOLDOWN_MS,
+) {
     private val logger = LoggerFactory.getLogger(SourceUpstreamGuard::class.java)
-
-    @Volatile
-    internal var clockNanos: () -> Long = System::nanoTime
-
-    @Volatile
-    internal var baseCooldownMs: Long = DEFAULT_BASE_COOLDOWN_MS
-
-    @Volatile
-    internal var maxCooldownMs: Long = DEFAULT_MAX_COOLDOWN_MS
 
     private data class BreakerKey(
         val sourceId: String,
@@ -49,14 +42,6 @@ internal object SourceUpstreamGuard {
     )
 
     private val breakers = ConcurrentHashMap<BreakerKey, BreakerState>()
-
-    fun rateLimitMessage(): LocalizedText = LocalizedText.key(RATE_LIMIT_ERROR_KEY)
-
-    fun isRateLimitFailure(error: Throwable): Boolean =
-        generateSequence(error) { it.cause }.any { it is SourceRateLimitException }
-
-    fun isRateLimitMessage(message: LocalizedText?): Boolean =
-        message is LocalizedText.Key && message.key == RATE_LIMIT_ERROR_KEY
 
     fun isOpen(
         sourceId: String,
@@ -75,6 +60,25 @@ internal object SourceUpstreamGuard {
         val state = breakers[BreakerKey(sourceId, bucket)] ?: return 0L
         val remainingNanos = state.openUntilNanos - nowNanos
         return if (remainingNanos > 0L) (remainingNanos + 999_999L) / 1_000_000L else 0L
+    }
+
+    /**
+     * Returns the smallest positive cooldown remaining among [sourceIds] in [bucket], or `null`
+     * when none of them is currently open.
+     */
+    fun minRemainingCooldownMs(
+        sourceIds: Iterable<String>,
+        bucket: SourceOperationBucket,
+        nowNanos: Long = clockNanos(),
+    ): Long? {
+        var minMs: Long? = null
+        for (sourceId in sourceIds) {
+            val remaining = remainingCooldownMs(sourceId, bucket, nowNanos)
+            if (remaining > 0L && (minMs == null || remaining < minMs)) {
+                minMs = remaining
+            }
+        }
+        return minMs
     }
 
     /**
@@ -159,6 +163,73 @@ internal object SourceUpstreamGuard {
         val factor = 1L shl shift
         val scaled = if (base > Long.MAX_VALUE / factor) Long.MAX_VALUE else base * factor
         return scaled.coerceAtMost(max)
+    }
+
+    companion object {
+        internal const val RATE_LIMIT_ERROR_KEY: String = "error.moemusic.source.rate_limit"
+        internal const val DEFAULT_BASE_COOLDOWN_MS: Long = 60_000L
+        internal const val DEFAULT_MAX_COOLDOWN_MS: Long = 600_000L
+
+        internal val shared: SourceUpstreamGuard = SourceUpstreamGuard()
+
+        internal var clockNanos: () -> Long
+            get() = shared.clockNanos
+            set(value) {
+                shared.clockNanos = value
+            }
+
+        internal var baseCooldownMs: Long
+            get() = shared.baseCooldownMs
+            set(value) {
+                shared.baseCooldownMs = value
+            }
+
+        internal var maxCooldownMs: Long
+            get() = shared.maxCooldownMs
+            set(value) {
+                shared.maxCooldownMs = value
+            }
+
+        fun rateLimitMessage(): LocalizedText = LocalizedText.key(RATE_LIMIT_ERROR_KEY)
+
+        fun isRateLimitFailure(error: Throwable): Boolean =
+            generateSequence(error) { it.cause }.any { it is SourceRateLimitException }
+
+        fun isRateLimitMessage(message: LocalizedText?): Boolean =
+            message is LocalizedText.Key && message.key == RATE_LIMIT_ERROR_KEY
+
+        fun isOpen(
+            sourceId: String,
+            bucket: SourceOperationBucket,
+            nowNanos: Long = shared.clockNanos(),
+        ): Boolean = shared.isOpen(sourceId, bucket, nowNanos)
+
+        fun remainingCooldownMs(
+            sourceId: String,
+            bucket: SourceOperationBucket,
+            nowNanos: Long = shared.clockNanos(),
+        ): Long = shared.remainingCooldownMs(sourceId, bucket, nowNanos)
+
+        fun minRemainingCooldownMs(
+            sourceIds: Iterable<String>,
+            bucket: SourceOperationBucket,
+            nowNanos: Long = shared.clockNanos(),
+        ): Long? = shared.minRemainingCooldownMs(sourceIds, bucket, nowNanos)
+
+        fun recordRateLimit(
+            sourceId: String,
+            bucket: SourceOperationBucket,
+            nowNanos: Long = shared.clockNanos(),
+        ): Long = shared.recordRateLimit(sourceId, bucket, nowNanos)
+
+        fun recordSuccess(sourceId: String, bucket: SourceOperationBucket) =
+            shared.recordSuccess(sourceId, bucket)
+
+        fun clearSource(sourceId: String) = shared.clearSource(sourceId)
+
+        fun clear() = shared.clear()
+
+        internal fun resetForTests() = shared.resetForTests()
     }
 }
 
