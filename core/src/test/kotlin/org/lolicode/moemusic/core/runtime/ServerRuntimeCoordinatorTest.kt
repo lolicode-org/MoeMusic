@@ -366,10 +366,17 @@ class ServerRuntimeCoordinatorTest {
             ctrl.enqueueAndPlay(TrackInfo("deferred-1", "Deferred 1", emptyList(), 60_000L) { sourceId = "reload-wake-source" })
 
             val rlDeadline = System.currentTimeMillis() + 2_000L
-            while (System.currentTimeMillis() < rlDeadline && !SourceUpstreamGuard.isOpen("reload-wake-source", SourceOperationBucket.PLAYBACK)) {
+            while (
+                System.currentTimeMillis() < rlDeadline &&
+                (!SourceUpstreamGuard.isOpen("reload-wake-source", SourceOperationBucket.PLAYBACK) ||
+                    ctrl.isSkipInFlight ||
+                    ctrl.userQueueSize() != 1)
+            ) {
                 Thread.sleep(10)
             }
             assertTrue(SourceUpstreamGuard.isOpen("reload-wake-source", SourceOperationBucket.PLAYBACK))
+            assertFalse(ctrl.isSkipInFlight)
+            assertEquals(1, ctrl.userQueueSize())
             assertNull(ctrl.currentContext)
 
             // Fix upstream and run disk reload -> breaker clears and deferred user track starts immediately.

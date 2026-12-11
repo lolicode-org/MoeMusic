@@ -527,7 +527,7 @@ class TrackQueueTest {
     @Test
     fun `autoplay manager throttles repeated empty refetch attempts`() {
         val queue = TrackQueue()
-        var fetchCount = 0
+        val fetchCount = AtomicInteger(0)
         val manager = AutoplayManager(
             config = AutoplayConfig(enabled = true, maxTracksPerSource = 10),
             scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
@@ -538,20 +538,24 @@ class TrackQueueTest {
             override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
 
             override suspend fun getAutoplayTracks(): List<TrackInfo> {
-                fetchCount += 1
+                fetchCount.incrementAndGet()
                 return emptyList()
             }
         }
 
-        manager.initialize(queue, listOf(source))
-        assertTrue(awaitCondition(timeoutMs = 1_000) { fetchCount == 1 })
+        try {
+            manager.initialize(queue, listOf(source))
+            assertTrue(awaitCondition(timeoutMs = 1_000) { fetchCount.get() == 1 })
 
-        repeat(5) {
-            assertNull(queue.nextTrack())
+            repeat(5) {
+                assertNull(queue.nextTrack())
+            }
+            Thread.sleep(100)
+
+            assertEquals(1, fetchCount.get(), "empty autoplay decks should not retrigger immediate refetch loops")
+        } finally {
+            manager.close()
         }
-        Thread.sleep(100)
-
-        assertEquals(1, fetchCount, "empty autoplay decks should not retrigger immediate refetch loops")
     }
 
     @Test
@@ -562,35 +566,36 @@ class TrackQueueTest {
             queue = queue,
             eventBus = EventBusImpl(),
         )
-        var autoplayFetchCount = 0
+        val autoplayFetchCount = AtomicInteger(0)
         val source = object : MusicSource {
             override val id: String = "broken-autoplay"
 
             override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = throw SourceNetworkException()
 
             override suspend fun getAutoplayTracks(): List<TrackInfo> {
-                autoplayFetchCount += 1
+                val count = autoplayFetchCount.incrementAndGet()
                 return listOf(
-                    SAMPLE_TRACK.copy { id = "broken-autoplay-$autoplayFetchCount"; sourceId = "broken-autoplay" },
+                    SAMPLE_TRACK.copy { id = "broken-autoplay-$count"; sourceId = "broken-autoplay" },
                 )
             }
         }
+        val manager = AutoplayManager(
+            config = AutoplayConfig(enabled = true, maxTracksPerSource = 10),
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+            minimumRefetchIntervalMs = 5_000L,
+        )
         PluginManager.musicSources += source
         try {
-            val manager = AutoplayManager(
-                config = AutoplayConfig(enabled = true, maxTracksPerSource = 10),
-                scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
-                minimumRefetchIntervalMs = 5_000L,
-            )
-
             manager.initialize(queue, listOf(source), controller::startNextIfStopped)
 
-            assertTrue(awaitCondition(timeoutMs = 1_000) { autoplayFetchCount >= 1 })
+            assertTrue(awaitCondition(timeoutMs = 1_000) { autoplayFetchCount.get() >= 1 })
             Thread.sleep(200)
 
-            assertTrue(autoplayFetchCount <= 2, "all-fail autoplay tracks should not hammer autoplay refetches")
+            assertTrue(autoplayFetchCount.get() <= 2, "all-fail autoplay tracks should not hammer autoplay refetches")
             assertNull(controller.currentContext)
         } finally {
+            manager.close()
+            controller.cancelBackgroundJobs()
             PluginManager.musicSources -= source
         }
     }
@@ -958,13 +963,17 @@ class ServerPlaybackControllerTest {
         val shortTrack = SAMPLE_TRACK.copy { id = "short-track"; title = "Short Track"; durationMs = 180L }
 
         withSampleSource {
-            ctrl.play(shortTrack, shortTrack.directPlayback())
-            ctrl.seek(150L)
+            try {
+                ctrl.play(shortTrack, shortTrack.directPlayback())
+                ctrl.seek(150L)
 
-            assertTrue(awaitCondition(timeoutMs = 1_000) {
-                channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH } >= 2
-            }, "seek should rebuild the advance timer based on the new remaining duration")
-            assertEquals("next-track", ctrl.currentContext?.track?.id)
+                assertTrue(awaitCondition(timeoutMs = 1_000) {
+                    channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH } >= 2
+                }, "seek should rebuild the advance timer based on the new remaining duration")
+                assertEquals("next-track", ctrl.currentContext?.track?.id)
+            } finally {
+                ctrl.cancelBackgroundJobs()
+            }
         }
     }
 
@@ -974,23 +983,27 @@ class ServerPlaybackControllerTest {
             enqueueUser(SAMPLE_TRACK.copy { id = "next-track"; title = "Next Track" })
         }
         val (ctrl, channel) = freshController(queue)
-        val shortTrack = SAMPLE_TRACK.copy { id = "short-track"; title = "Short Track"; durationMs = 160L }
+        val shortTrack = SAMPLE_TRACK.copy { id = "short-track"; title = "Short Track"; durationMs = 300L }
 
         withSampleSource {
-            ctrl.play(shortTrack, shortTrack.directPlayback())
-            ctrl.seek(120L)
-            ctrl.pause()
+            try {
+                ctrl.play(shortTrack, shortTrack.directPlayback())
+                ctrl.seek(150L)
+                ctrl.pause()
 
-            Thread.sleep(120)
-            assertEquals(1, channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH },
-                "pause should cancel the in-flight advance timer")
+                Thread.sleep(220)
+                assertEquals(1, channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH },
+                    "pause should cancel the in-flight advance timer")
 
-            ctrl.resume()
+                ctrl.resume()
 
-            assertTrue(awaitCondition(timeoutMs = 1_000) {
-                channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH } >= 2
-            }, "resume should rebuild the advance timer from the paused position")
-            assertEquals("next-track", ctrl.currentContext?.track?.id)
+                assertTrue(awaitCondition(timeoutMs = 1_000) {
+                    channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH } >= 2
+                }, "resume should rebuild the advance timer from the paused position")
+                assertEquals("next-track", ctrl.currentContext?.track?.id)
+            } finally {
+                ctrl.cancelBackgroundJobs()
+            }
         }
     }
 
@@ -1296,20 +1309,24 @@ class ServerPlaybackControllerTest {
         val shortTrack = SAMPLE_TRACK.copy { id = "short-track"; title = "Short Track"; durationMs = 120L }
 
         withSampleSource {
-            ctrl.play(shortTrack, shortTrack.directPlayback())
-            ctrl.seek(100L)
+            try {
+                ctrl.play(shortTrack, shortTrack.directPlayback())
+                ctrl.seek(100L)
 
-            assertTrue(awaitCondition(timeoutMs = 1_000) {
-                ctrl.currentContext == null
-            })
+                assertTrue(awaitCondition(timeoutMs = 1_000) {
+                    ctrl.currentContext == null && !ctrl.isSkipInFlight
+                })
 
-            queue.autoplaySupplier = { SAMPLE_TRACK.copy { id = "autoplay-after-exhaust"; title = "Autoplay After Exhaust" } }
-            ctrl.startNextIfStopped()
+                queue.autoplaySupplier = { SAMPLE_TRACK.copy { id = "autoplay-after-exhaust"; title = "Autoplay After Exhaust" } }
+                ctrl.startNextIfStopped()
 
-            assertTrue(awaitCondition(timeoutMs = 1_000) {
-                channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH } >= 2
-            })
-            assertEquals("autoplay-after-exhaust", ctrl.currentContext?.track?.id)
+                assertTrue(awaitCondition(timeoutMs = 1_000) {
+                    channel.broadcasts.count { it.id == PacketIds.PLAYBACK_SNAPSHOT_PUSH } >= 2
+                })
+                assertEquals("autoplay-after-exhaust", ctrl.currentContext?.track?.id)
+            } finally {
+                ctrl.cancelBackgroundJobs()
+            }
         }
     }
 
@@ -1344,7 +1361,7 @@ class ServerPlaybackControllerTest {
             enqueueUser(SAMPLE_TRACK.copy { id = "bad-track"; title = "Bad Track"; sourceId = "broken" })
             enqueueUser(SAMPLE_TRACK.copy { id = "good-track"; title = "Good Track" })
         }
-        val incidents = mutableListOf<Pair<String, LocalizedText?>>()
+        val incidents = CopyOnWriteArrayList<Pair<String, LocalizedText?>>()
         val ctrl = ServerPlaybackController(
             channel = CapturingChannel(),
             queue = queue,
@@ -1365,6 +1382,7 @@ class ServerPlaybackControllerTest {
             assertEquals(listOf("Bad Track"), incidents.map { it.first })
             assertEquals(LocalizedText.key("error.moemusic.source.network"), incidents.single().second)
         } finally {
+            ctrl.cancelBackgroundJobs()
             PluginManager.musicSources -= source
             PluginManager.musicSources -= SAMPLE_SOURCE
         }
@@ -1378,7 +1396,7 @@ class ServerPlaybackControllerTest {
             enqueueUser(SAMPLE_TRACK.copy { id = "blocked-track"; title = "Blocked Track"; sourceId = "blocked" })
             enqueueUser(SAMPLE_TRACK.copy { id = "good-track"; title = "Good Track" })
         }
-        val incidents = mutableListOf<Pair<String, LocalizedText?>>()
+        val incidents = CopyOnWriteArrayList<Pair<String, LocalizedText?>>()
         val ctrl = ServerPlaybackController(
             channel = CapturingChannel(),
             queue = queue,
@@ -1400,6 +1418,7 @@ class ServerPlaybackControllerTest {
             assertEquals(listOf("Blocked Track"), incidents.map { it.first })
             assertEquals(LocalizedText.key("error.moemusic.media_policy.local_file_disabled"), incidents.single().second)
         } finally {
+            ctrl.cancelBackgroundJobs()
             PluginManager.musicSources -= blockedSource
             PluginManager.musicSources -= SAMPLE_SOURCE
         }
@@ -2130,6 +2149,7 @@ class ServerPlaybackControllerTest {
         val sourceId = "async-autoresume-source"
         val refreshStarted = CountDownLatch(1)
         val allowRefreshFinish = CountDownLatch(1)
+        val firstRefreshFinished = CountDownLatch(1)
         val resolveCalls = AtomicInteger(0)
         val nowEpoch = AtomicLong(1_700_000_000_000L)
         val nowNanos = AtomicLong(1_000_000_000L)
@@ -2138,20 +2158,27 @@ class ServerPlaybackControllerTest {
             override val supportsDeferredMetadataRefresh: Boolean = false
             override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
                 val call = resolveCalls.incrementAndGet()
+                val baseEpoch = nowEpoch.get()
                 if (call == 1) {
                     refreshStarted.countDown()
                     allowRefreshFinish.await(5, TimeUnit.SECONDS)
                 }
-                return PlaybackResolution(
-                    PlaybackResource("https://cdn.example.com/${track.id}-$call.mp3") {
-                        expiresAtEpochMs = nowEpoch.get() + 3_600_000L
+                return try {
+                    PlaybackResolution(
+                        PlaybackResource("https://cdn.example.com/${track.id}-$call.mp3") {
+                            expiresAtEpochMs = baseEpoch + 3_600_000L
+                        }
+                    )
+                } finally {
+                    if (call == 1) {
+                        firstRefreshFinished.countDown()
                     }
-                )
+                }
             }
         }
+        val (ctrl, _) = freshController()
         PluginManager.musicSources += source
         try {
-            val (ctrl, _) = freshController()
             ctrl.epochMillisClock = { nowEpoch.get() }
             ctrl.nanoClock = { nowNanos.get() }
 
@@ -2175,7 +2202,8 @@ class ServerPlaybackControllerTest {
             // Simulate last listener leaving before refresh completes -> cancel pending auto-resume.
             ctrl.autoPause()
             allowRefreshFinish.countDown()
-            Thread.sleep(150)
+            assertTrue(firstRefreshFinished.await(2, TimeUnit.SECONDS), "first resolve should finish after latch release")
+            Thread.sleep(100)
             assertTrue(
                 ctrl.currentContext?.state is PlaybackState.Paused,
                 "cancelled autoResume must not resume playback after listeners left",
@@ -2189,6 +2217,7 @@ class ServerPlaybackControllerTest {
             assertEquals("https://cdn.example.com/async-1-2.mp3", ctrl.currentContext?.playback?.url)
         } finally {
             allowRefreshFinish.countDown()
+            ctrl.cancelBackgroundJobs()
             PluginManager.musicSources -= source
         }
     }
@@ -2285,15 +2314,23 @@ class ServerPlaybackControllerTest {
             assertEquals(0, nonAutoplayCalls.get(), "non-autoplay source must not be polled during refetch")
 
             val (ctrl, _) = freshController(queue)
-            ctrl.startNextIfStopped()
-            assertTrue(awaitCondition(timeoutMs = 1_500) { resolveCalls.get() == 1 })
-            Thread.sleep(150)
+            try {
+                ctrl.startNextIfStopped()
+                assertTrue(awaitCondition(timeoutMs = 1_500) {
+                    resolveCalls.get() == 1 &&
+                        !ctrl.isSkipInFlight &&
+                        SourceUpstreamGuard.isOpen("autoplay-only-source", SourceOperationBucket.PLAYBACK)
+                })
+                Thread.sleep(150)
 
-            assertEquals(1, resolveCalls.get(), "controller must stop immediately instead of retrying when only HttpMusicSource/non-autoplay sources remain healthy")
-            assertEquals(1, autoplayCalls.get(), "AutoplayManager must not trigger redundant refetches because HttpMusicSource is registered")
-            assertEquals(0, nonAutoplayCalls.get())
-            assertNull(queue.nextTrack())
-            assertEquals(1, autoplayCalls.get(), "nextTrack() must not refetch when only non-autoplay sources are outside cooldown")
+                assertEquals(1, resolveCalls.get(), "controller must stop immediately instead of retrying when only HttpMusicSource/non-autoplay sources remain healthy")
+                assertEquals(1, autoplayCalls.get(), "AutoplayManager must not trigger redundant refetches because HttpMusicSource is registered")
+                assertEquals(0, nonAutoplayCalls.get())
+                assertNull(queue.nextTrack())
+                assertEquals(1, autoplayCalls.get(), "nextTrack() must not refetch when only non-autoplay sources are outside cooldown")
+            } finally {
+                ctrl.cancelBackgroundJobs()
+            }
         } finally {
             manager.close()
             PluginManager.musicSources -= listOf(HttpMusicSource, nonAutoplaySource, autoplaySource)
@@ -2305,6 +2342,7 @@ class ServerPlaybackControllerTest {
         val sourceId = "async-stop-race-source"
         val refreshStarted = CountDownLatch(1)
         val allowRefreshFinish = CountDownLatch(1)
+        val refreshFinished = CountDownLatch(1)
         val nowEpoch = AtomicLong(1_700_000_000_000L)
         val nowNanos = AtomicLong(1_000_000_000L)
         val source = object : MusicSource {
@@ -2313,16 +2351,20 @@ class ServerPlaybackControllerTest {
             override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
                 refreshStarted.countDown()
                 allowRefreshFinish.await(5, TimeUnit.SECONDS)
-                return PlaybackResolution(
-                    PlaybackResource("https://cdn.example.com/${track.id}-refreshed.mp3") {
-                        expiresAtEpochMs = nowEpoch.get() + 3_600_000L
-                    }
-                )
+                return try {
+                    PlaybackResolution(
+                        PlaybackResource("https://cdn.example.com/${track.id}-refreshed.mp3") {
+                            expiresAtEpochMs = nowEpoch.get() + 3_600_000L
+                        }
+                    )
+                } finally {
+                    refreshFinished.countDown()
+                }
             }
         }
+        val (ctrl, _) = freshController()
         PluginManager.musicSources += source
         try {
-            val (ctrl, _) = freshController()
             ctrl.epochMillisClock = { nowEpoch.get() }
             ctrl.nanoClock = { nowNanos.get() }
 
@@ -2342,12 +2384,14 @@ class ServerPlaybackControllerTest {
 
             ctrl.stop()
             allowRefreshFinish.countDown()
-            Thread.sleep(150)
+            assertTrue(refreshFinished.await(2, TimeUnit.SECONDS))
+            Thread.sleep(100)
 
             assertNull(ctrl.currentContext, "stop() during in-flight async autoResume must not resurrect stopped track")
             assertFalse(ctrl.isAutoPaused)
         } finally {
             allowRefreshFinish.countDown()
+            ctrl.cancelBackgroundJobs()
             PluginManager.musicSources -= source
         }
     }
@@ -2712,34 +2756,34 @@ class ServerPlaybackControllerTest {
                 throw SourceRateLimitException()
             }
         }
-        val guard = SourceUpstreamGuard(baseCooldownMs = 120L, maxCooldownMs = 240L)
+        val guard = SourceUpstreamGuard(baseCooldownMs = 250L, maxCooldownMs = 500L)
         PluginManager.musicSources += source
+        val queue = TrackQueue()
+        queue.enqueueUser(SAMPLE_TRACK.copy { id = "cancel-rec-1"; this.sourceId = sourceId })
+        val audiencePresent = AtomicBoolean(true)
+        val ctrl = ServerPlaybackController(
+            channel = CapturingChannel(),
+            queue = queue,
+            eventBus = EventBusImpl(),
+            onUserQueueTrackSkipped = null,
+            onTrackSubmitted = null,
+            onUserQueueTrackDeferred = null,
+            hasAudience = { audiencePresent.get() },
+            upstreamGuard = guard,
+        ).apply {
+            minRecoveryDelayMs = 20L
+            recoveryBufferMs = 20L
+        }
         try {
-            val queue = TrackQueue()
-            queue.enqueueUser(SAMPLE_TRACK.copy { id = "cancel-rec-1"; this.sourceId = sourceId })
-            val audiencePresent = AtomicBoolean(true)
-            val ctrl = ServerPlaybackController(
-                channel = CapturingChannel(),
-                queue = queue,
-                eventBus = EventBusImpl(),
-                onUserQueueTrackSkipped = null,
-                onTrackSubmitted = null,
-                onUserQueueTrackDeferred = null,
-                hasAudience = { audiencePresent.get() },
-                upstreamGuard = guard,
-            ).apply {
-                minRecoveryDelayMs = 20L
-                recoveryBufferMs = 20L
-            }
-
             ctrl.startNextIfStopped()
             assertTrue(awaitCondition(timeoutMs = 1_500) { attempts.get() == 1 && !ctrl.isSkipInFlight })
             // Audience leaves while stopped and waiting for recovery -> recovery must be cancelled.
             audiencePresent.set(false)
             ctrl.autoPause()
-            Thread.sleep(250)
+            Thread.sleep(350)
             assertEquals(1, attempts.get(), "cancelled recoveryJob must not probe upstream with zero audience")
         } finally {
+            ctrl.cancelBackgroundJobs()
             PluginManager.musicSources -= source
         }
     }

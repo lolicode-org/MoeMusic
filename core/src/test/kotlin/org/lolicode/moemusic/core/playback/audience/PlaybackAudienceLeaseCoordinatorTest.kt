@@ -87,14 +87,17 @@ class PlaybackAudienceLeaseCoordinatorTest {
         val coordinator = PlaybackAudienceLeaseCoordinator(ctrl)
         coordinator.beginSession()
         PluginManager.musicSources += sampleSource
+        try {
+            coordinator.acquire("compat-a")
 
-        coordinator.acquire("compat-a")
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (System.nanoTime() < deadline && ctrl.currentContext == null) {
+                Thread.sleep(10)
+            }
 
-        val deadline = System.nanoTime() + 1_000_000_000L
-        while (System.nanoTime() < deadline && ctrl.currentContext == null) {
-            Thread.sleep(10)
+            assertEquals("autoplay-lease-track", ctrl.currentContext?.track?.id)
+        } finally {
+            ctrl.cancelBackgroundJobs()
         }
-
-        assertEquals("autoplay-lease-track", ctrl.currentContext?.track?.id)
     }
 }

@@ -21,12 +21,16 @@ import kotlin.test.*
 @ResourceLock("PluginManager")
 class TrackSubmissionServiceTest {
 
+    private val createdControllers = mutableListOf<ServerPlaybackController>()
+
     init {
         ModConfigManager.load(Files.createTempDirectory("moemusic-track-submission-test"))
     }
 
     @AfterEach
     fun resetConfig() {
+        createdControllers.forEach(ServerPlaybackController::cancelBackgroundJobs)
+        createdControllers.clear()
         ModConfigManager.save(MoeMusicConfig())
     }
 
@@ -134,7 +138,7 @@ class TrackSubmissionServiceTest {
     fun `submitResolved refreshes caller supplied metadata when source can provide it`() = runBlocking {
         var getTrackInfoCalls = 0
         val source = object : MusicSource {
-            override val id: String = "source"
+            override val id: String = "refresh-metadata-source"
 
             override suspend fun getTrackInfo(trackId: String, submitter: MoeMusicUser?): UserResult<TrackInfo?> {
                 getTrackInfoCalls++
@@ -174,7 +178,7 @@ class TrackSubmissionServiceTest {
     fun `submitResolvedFromSource skips authoritative metadata refresh`() = runBlocking {
         var getTrackInfoCalls = 0
         val source = object : MusicSource {
-            override val id: String = "source"
+            override val id: String = "skip-refresh-source"
 
             override suspend fun getTrackInfo(trackId: String, submitter: MoeMusicUser?): UserResult<TrackInfo?> {
                 getTrackInfoCalls++
@@ -255,6 +259,11 @@ class TrackSubmissionServiceTest {
                 submitter = player,
                 mode = TrackAddMode.NORMAL,
             )
+            // Wait for async auto-start to finish so track-1 has settled into currentContext.
+            assertTrue(
+                awaitCondition { controller.currentContext?.track?.id == "track-1" && !controller.isSkipInFlight },
+                "track-1 should start playing before submitting subsequent tracks",
+            )
             service.submitResolved(
                 track = TrackInfo(id = "track-2", title = "Track 2", artists = listOf("Artist").toArtistInfos(), durationMs = 60_000) { sourceId = source.id },
                 submitter = player,
@@ -298,6 +307,10 @@ class TrackSubmissionServiceTest {
                 track = TrackInfo(id = "track-1", title = "Track 1", artists = listOf("Artist").toArtistInfos(), durationMs = 70_000) { sourceId = source.id },
                 submitter = player,
                 mode = TrackAddMode.NORMAL,
+            )
+            assertTrue(
+                awaitCondition { controller.currentContext?.track?.id == "track-1" && !controller.isSkipInFlight },
+                "track-1 should start playing before checking cumulative duration limit",
             )
 
             val error = assertFailsWith<UserFacingException> {
@@ -377,6 +390,10 @@ class TrackSubmissionServiceTest {
                     mode = TrackAddMode.NORMAL,
                 )
             }
+            assertTrue(
+                awaitCondition { controller.currentContext?.track?.id == "track-0" && !controller.isSkipInFlight },
+                "track-0 should finish starting before inspecting user track metrics",
+            )
             assertEquals(15, controller.currentUserTrackMetrics(player).count)
         }
     }
@@ -458,6 +475,16 @@ class TrackSubmissionServiceTest {
                 submitter = player1,
                 mode = TrackAddMode.NORMAL,
             )
+            // NORMAL auto-starts asynchronously on Dispatchers.IO; wait until track-1 leaves the
+            // user queue and becomes the active track before filling the queue to maxTotalQueuedTracks.
+            assertTrue(
+                awaitCondition {
+                    controller.currentContext?.track?.id == "track-1" &&
+                        !controller.isSkipInFlight &&
+                        controller.userQueueSize() == 0
+                },
+                "track-1 should finish auto-starting and leave the user queue before queuing track-2 and track-3",
+            )
             service.submitResolved(
                 track = TrackInfo(id = "track-2", title = "Track 2", artists = listOf("Artist").toArtistInfos(), durationMs = 60_000) { sourceId = source.id },
                 submitter = player1,
@@ -520,7 +547,16 @@ class TrackSubmissionServiceTest {
         queue = TrackQueue(),
         eventBus = EventBusImpl(),
         onUserQueueTrackSkipped = { _, _ -> },
-    )
+    ).also(createdControllers::add)
+
+    private fun awaitCondition(timeoutMs: Long = 2_000L, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            Thread.sleep(10)
+        }
+        return condition()
+    }
 
     private suspend fun withMusicSource(source: MusicSource, block: suspend () -> Unit) {
         synchronized(PluginManager.musicSources) {
