@@ -11,7 +11,7 @@ kotlin = "2.4.21"  # latest compiler supporting Kotlin 2.2 target without deprec
 wire = "7.2.2"
 
 # Baseline runtime libraries (guaranteed across all supported platforms).
-lavaplayer = "2.4.6"
+lavaplayer = "2.4.7"
 ktoml-core = "0.7.1"
 ktoml-file = "0.7.1"
 slf4j = "1.7.36"
