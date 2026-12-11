@@ -1151,28 +1151,57 @@ class ServerPlaybackControllerTest {
 
     @Test
     fun `concurrent skip calls coalesce and discard redundant skip while advancing`() {
-        val t1 = SAMPLE_TRACK.copy { id = "track-1"; title = "Track 1" }
-        val t2 = SAMPLE_TRACK.copy { id = "track-2"; title = "Track 2" }
+        val sourceId = "coalesce-skip-source"
+        val resolveStarted = CountDownLatch(1)
+        val allowResolveFinish = CountDownLatch(1)
+        val resolveCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = sourceId
+            override val supportsDeferredMetadataRefresh: Boolean = false
+
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
+                resolveCalls.incrementAndGet()
+                if (track.id == "track-1") {
+                    resolveStarted.countDown()
+                    allowResolveFinish.await(5, TimeUnit.SECONDS)
+                }
+                return PlaybackResolution(track.directPlayback())
+            }
+        }
+        val t1 = SAMPLE_TRACK.copy { id = "track-1"; title = "Track 1"; this.sourceId = sourceId }
+        val t2 = SAMPLE_TRACK.copy { id = "track-2"; title = "Track 2"; this.sourceId = sourceId }
         val queue = TrackQueue().apply {
             enqueueUser(t1)
             enqueueUser(t2)
         }
         val (ctrl, _) = freshController(queue)
 
-        withSampleSource {
+        PluginManager.musicSources += source
+        try {
             ctrl.play(SAMPLE_TRACK, SAMPLE_TRACK.directPlayback())
-            // First skip triggers advance to track-1
+            // First skip triggers advance to track-1 and pauses inside resolve().
             ctrl.skip()
-            // Second skip issued immediately before track-1 finishes resolving
-            ctrl.skip()
+            assertTrue(resolveStarted.await(2, TimeUnit.SECONDS), "first skip should enter resolve() for track-1")
+            assertTrue(ctrl.isSkipInFlight)
 
-            assertTrue(awaitCondition(timeoutMs = 1_000) {
+            // Redundant skip issued while track-1 is still resolving must be discarded.
+            ctrl.skip()
+            assertTrue(ctrl.isSkipInFlight)
+
+            allowResolveFinish.countDown()
+
+            assertTrue(awaitCondition(timeoutMs = 2_000) {
                 ctrl.currentContext?.track?.id == "track-1" && !ctrl.isSkipInFlight
             })
             // track-2 must still be pending in the queue, not popped or dropped
+            assertEquals(1, resolveCalls.get())
             assertEquals(1, queue.userQueueSize())
             assertEquals("track-2", queue.getQueuedTrack(0)?.id)
             assertFalse(ctrl.isSkipInFlight)
+        } finally {
+            allowResolveFinish.countDown()
+            ctrl.cancelBackgroundJobs()
+            PluginManager.musicSources -= source
         }
     }
 
