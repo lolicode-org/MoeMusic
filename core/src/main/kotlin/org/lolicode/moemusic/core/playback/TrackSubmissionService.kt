@@ -3,7 +3,7 @@ package org.lolicode.moemusic.core.playback
 import kotlinx.coroutines.CancellationException
 import org.lolicode.moemusic.api.FilterBlockException
 import org.lolicode.moemusic.api.IdentifierResolvableMusicSource
-import org.lolicode.moemusic.api.SourceRateLimitException
+import org.lolicode.moemusic.api.SourceException
 import org.lolicode.moemusic.api.service.FilterVerdict
 import org.lolicode.moemusic.api.service.ITrackSubmissionService
 import org.lolicode.moemusic.api.LocalizedText
@@ -156,8 +156,15 @@ class TrackSubmissionService(
         trackId: String,
         submitter: MoeMusicUser?,
     ): UserResult<TrackInfo?> {
-        if (SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)) {
-            throw SourceRateLimitException()
+        val remainingCooldownMs = SourceUpstreamGuard.remainingCooldownMs(source.id, SourceOperationBucket.PLAYBACK)
+        if (remainingCooldownMs > 0L) {
+            logger.debug(
+                "Rejecting getTrackInfo for source='{}' trackId='{}' locally while playback circuit breaker is open ({}ms remaining).",
+                source.id,
+                trackId,
+                remainingCooldownMs,
+            )
+            throw SourceException(SourceUpstreamGuard.cooldownMessage(remainingCooldownMs))
         }
         val key = TrackInfoFlightKey(source.id, trackId, submitter?.id)
         val result = try {
@@ -168,14 +175,24 @@ class TrackSubmissionService(
             throw e
         } catch (e: Exception) {
             if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                SourceUpstreamGuard.recordRateLimit(
+                    sourceId = source.id,
+                    bucket = SourceOperationBucket.PLAYBACK,
+                    operation = "getTrackInfo",
+                    reason = SourceUpstreamGuard.describeFailure(e, "trackId='$trackId'"),
+                )
             }
             throw e
         }
         when (result) {
             is UserResult.Success -> SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
             is UserResult.Error -> if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
-                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                SourceUpstreamGuard.recordRateLimit(
+                    sourceId = source.id,
+                    bucket = SourceOperationBucket.PLAYBACK,
+                    operation = "getTrackInfo",
+                    reason = "trackId='$trackId' | source returned error.moemusic.source.rate_limit",
+                )
             }
         }
         return result
@@ -186,8 +203,15 @@ class TrackSubmissionService(
         selectionId: String,
         submitter: MoeMusicUser?,
     ): UserResult<SelectionResolveResult?> {
-        if (SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK)) {
-            throw SourceRateLimitException()
+        val remainingCooldownMs = SourceUpstreamGuard.remainingCooldownMs(source.id, SourceOperationBucket.PLAYBACK)
+        if (remainingCooldownMs > 0L) {
+            logger.debug(
+                "Rejecting resolveSelection for source='{}' selectionId='{}' locally while playback circuit breaker is open ({}ms remaining).",
+                source.id,
+                selectionId,
+                remainingCooldownMs,
+            )
+            throw SourceException(SourceUpstreamGuard.cooldownMessage(remainingCooldownMs))
         }
         val result = try {
             source.resolveSelection(selectionId, submitter)
@@ -195,14 +219,24 @@ class TrackSubmissionService(
             throw e
         } catch (e: Exception) {
             if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                SourceUpstreamGuard.recordRateLimit(
+                    sourceId = source.id,
+                    bucket = SourceOperationBucket.PLAYBACK,
+                    operation = "resolveSelection",
+                    reason = SourceUpstreamGuard.describeFailure(e, "selectionId='$selectionId'"),
+                )
             }
             throw e
         }
         when (result) {
             is UserResult.Success -> SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
             is UserResult.Error -> if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
-                SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                SourceUpstreamGuard.recordRateLimit(
+                    sourceId = source.id,
+                    bucket = SourceOperationBucket.PLAYBACK,
+                    operation = "resolveSelection",
+                    reason = "selectionId='$selectionId' | source returned error.moemusic.source.rate_limit",
+                )
             }
         }
         return result

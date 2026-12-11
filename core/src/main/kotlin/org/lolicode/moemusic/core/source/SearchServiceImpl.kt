@@ -102,14 +102,21 @@ class SearchServiceImpl(
 
         enforceQueryContentFilter(effectiveQuery, submitter)
 
-        if (SourceUpstreamGuard.isOpen(resolvedSource.id, SourceOperationBucket.SEARCH)) {
+        val remainingCooldownMs = SourceUpstreamGuard.remainingCooldownMs(resolvedSource.id, SourceOperationBucket.SEARCH)
+        if (remainingCooldownMs > 0L) {
+            logger.debug(
+                "Rejecting search for source='{}' query='{}' locally while search circuit breaker is open ({}ms remaining).",
+                resolvedSource.id,
+                effectiveQuery.query,
+                remainingCooldownMs,
+            )
             return complete(
                 effectiveQuery,
                 entries = emptyList(),
                 total = 0,
                 hasMore = false,
                 sourceId = resolvedSource.id,
-                failure = SourceUpstreamGuard.rateLimitMessage(),
+                failure = SourceUpstreamGuard.cooldownMessage(remainingCooldownMs),
                 submitter = submitter,
             )
         }
@@ -129,9 +136,28 @@ class SearchServiceImpl(
             throw e
         } catch (e: Exception) {
             if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                SourceUpstreamGuard.recordRateLimit(resolvedSource.id, SourceOperationBucket.SEARCH)
+                SourceUpstreamGuard.recordRateLimit(
+                    sourceId = resolvedSource.id,
+                    bucket = SourceOperationBucket.SEARCH,
+                    operation = "search",
+                    reason = SourceUpstreamGuard.describeFailure(e, "query='${effectiveQuery.query}'"),
+                )
+            } else if (UserFacingErrors.isExpected(e)) {
+                logger.warn(
+                    "Search failed for source '{}' (query='{}'): {}",
+                    resolvedSource.id,
+                    effectiveQuery.query,
+                    SourceUpstreamGuard.describeFailure(e),
+                )
+            } else {
+                logger.error(
+                    "Unexpected error during search for source '{}' (query='{}'): {}",
+                    resolvedSource.id,
+                    effectiveQuery.query,
+                    e.message,
+                    e,
+                )
             }
-            logger.warn("Search failed for source '{}': {}", resolvedSource.id, e.message)
             return complete(
                 effectiveQuery,
                 entries = emptyList(),
@@ -150,7 +176,12 @@ class SearchServiceImpl(
             }
             is UserResult.Error -> {
                 if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
-                    SourceUpstreamGuard.recordRateLimit(resolvedSource.id, SourceOperationBucket.SEARCH)
+                    SourceUpstreamGuard.recordRateLimit(
+                        sourceId = resolvedSource.id,
+                        bucket = SourceOperationBucket.SEARCH,
+                        operation = "search",
+                        reason = "query='${effectiveQuery.query}' | source returned error.moemusic.source.rate_limit",
+                    )
                 }
                 return complete(
                     effectiveQuery,

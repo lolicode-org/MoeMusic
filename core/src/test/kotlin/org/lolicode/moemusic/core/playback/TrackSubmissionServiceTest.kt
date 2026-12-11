@@ -14,8 +14,11 @@ import org.lolicode.moemusic.core.event.EventBusImpl
 import org.lolicode.moemusic.core.transport.NetworkChannel
 import org.lolicode.moemusic.core.protocol.PacketId
 import org.lolicode.moemusic.core.plugin.PluginManager
+import org.lolicode.moemusic.core.source.SourceOperationBucket
+import org.lolicode.moemusic.core.source.SourceUpstreamGuard
 import java.nio.file.Files
 import java.util.*
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
 @ResourceLock("PluginManager")
@@ -32,6 +35,7 @@ class TrackSubmissionServiceTest {
         createdControllers.forEach(ServerPlaybackController::cancelBackgroundJobs)
         createdControllers.clear()
         ModConfigManager.save(MoeMusicConfig())
+        SourceUpstreamGuard.resetForTests()
     }
 
     @Test
@@ -535,6 +539,62 @@ class TrackSubmissionServiceTest {
             )
             assertEquals("track-5", internalOutcome.track.id)
             assertEquals(4, controller.userQueueSize())
+        }
+    }
+
+    @Test
+    fun `submitBySourceAndId and submitBySelection return cooldown error without calling upstream while breaker is open`() = runBlocking {
+        val getTrackInfoCalls = AtomicInteger(0)
+        val resolveSelectionCalls = AtomicInteger(0)
+        val source = object : MusicSource {
+            override val id: String = "cooled-submit-source"
+            override suspend fun getTrackInfo(trackId: String, submitter: MoeMusicUser?): UserResult<TrackInfo?> {
+                getTrackInfoCalls.incrementAndGet()
+                return UserResult.Error(LocalizedText.key("error.moemusic.source.rate_limit"))
+            }
+
+            override suspend fun resolveSelection(selectionId: String, submitter: MoeMusicUser?): UserResult<SelectionResolveResult?> {
+                resolveSelectionCalls.incrementAndGet()
+                return UserResult.Error(LocalizedText.key("error.moemusic.source.rate_limit"))
+            }
+
+            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
+        }
+
+        withMusicSource(source) {
+            val controller = freshController()
+            val service = TrackSubmissionService(controller)
+
+            // First hit: grace strike (returns upstream rate_limit, breaker still closed).
+            val firstError = assertFailsWith<UserFacingException> {
+                service.submitBySourceAndId(source.id, "t-1", null)
+            }
+            assertEquals("error.moemusic.source.rate_limit", (firstError.userMessage as LocalizedText.Key).key)
+            assertEquals(1, getTrackInfoCalls.get())
+            assertFalse(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK))
+
+            // Second hit: opens PLAYBACK breaker.
+            val secondError = assertFailsWith<UserFacingException> {
+                service.submitBySourceAndId(source.id, "t-2", null)
+            }
+            assertEquals("error.moemusic.source.rate_limit", (secondError.userMessage as LocalizedText.Key).key)
+            assertEquals(2, getTrackInfoCalls.get())
+            assertTrue(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK))
+
+            // Subsequent submitBySourceAndId and submitBySelection fast-fail locally with cooldown message.
+            val cooldownTrackError = assertFailsWith<SourceException> {
+                service.submitBySourceAndId(source.id, "t-3", null)
+            }
+            val cooldownTrackKey = assertIs<LocalizedText.Key>(cooldownTrackError.userMessage)
+            assertEquals("error.moemusic.source.cooldown", cooldownTrackKey.key)
+            assertEquals(2, getTrackInfoCalls.get(), "cooldown fast-fail must not call upstream getTrackInfo")
+
+            val cooldownSelError = assertFailsWith<SourceException> {
+                service.submitBySelection(source.id, "sel-1", null)
+            }
+            val cooldownSelKey = assertIs<LocalizedText.Key>(cooldownSelError.userMessage)
+            assertEquals("error.moemusic.source.cooldown", cooldownSelKey.key)
+            assertEquals(0, resolveSelectionCalls.get(), "cooldown fast-fail must not call upstream resolveSelection")
         }
     }
 

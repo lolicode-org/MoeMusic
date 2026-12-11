@@ -9,6 +9,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.lolicode.moemusic.api.LocalizedText
+import org.lolicode.moemusic.api.SourceRateLimitException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -29,12 +31,28 @@ class SourceUpstreamGuardTest {
     }
 
     @Test
-    fun `search and playback buckets stay isolated per source`() {
+    fun `search and playback buckets stay isolated per source and require two strikes before opening`() {
         val now = AtomicLong(1_000_000_000L)
         SourceUpstreamGuard.clockNanos = { now.get() }
 
-        val cooldown = SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.SEARCH)
+        // First strike is a grace strike — breaker remains closed.
+        val firstCooldown = SourceUpstreamGuard.recordRateLimit(
+            sourceId = "bilibili",
+            bucket = SourceOperationBucket.SEARCH,
+            operation = "search",
+            reason = "HTTP 412",
+        )
+        assertEquals(0L, firstCooldown)
+        assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.SEARCH))
 
+        // Second strike within window opens SEARCH bucket only.
+        now.addAndGet(5_000L * 1_000_000L)
+        val cooldown = SourceUpstreamGuard.recordRateLimit(
+            sourceId = "bilibili",
+            bucket = SourceOperationBucket.SEARCH,
+            operation = "search",
+            reason = "HTTP 412",
+        )
         assertEquals(SourceUpstreamGuard.DEFAULT_BASE_COOLDOWN_MS, cooldown)
         assertTrue(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.SEARCH))
         assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
@@ -42,36 +60,98 @@ class SourceUpstreamGuardTest {
     }
 
     @Test
+    fun `grace strike expires outside strike window and clears on success`() {
+        val now = AtomicLong(1_000_000_000L)
+        SourceUpstreamGuard.clockNanos = { now.get() }
+
+        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK, "resolve", "code=-460"))
+        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
+
+        // Advancing beyond the 30s strike window resets the grace strike.
+        now.addAndGet((SourceUpstreamGuard.DEFAULT_STRIKE_WINDOW_MS + 1_000L) * 1_000_000L)
+        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK, "resolve", "code=-460"))
+        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
+
+        // A success clears the grace strike so a subsequent single hit stays in grace period.
+        SourceUpstreamGuard.recordSuccess("ncm", SourceOperationBucket.PLAYBACK)
+        now.addAndGet(1_000L * 1_000_000L)
+        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK, "resolve", "code=-460"))
+        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
+    }
+
+    @Test
     fun `exponential backoff escalates on half-open failures and ignores concurrent in-flight bursts`() {
         val now = AtomicLong(1_000_000_000L)
         SourceUpstreamGuard.clockNanos = { now.get() }
 
-        assertEquals(60_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+        // Two hits within window open at 15s.
+        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+        now.addAndGet(1_000L * 1_000_000L)
+        assertEquals(15_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+
         // Concurrent in-flight failure during the same open window must not double the streak.
         now.addAndGet(5_000L * 1_000_000L)
         val remaining = SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK)
-        assertEquals(55_000L, remaining)
+        assertEquals(10_000L, remaining)
 
-        // Advance past first cooldown (60s) -> next probe failure doubles to 120s.
-        now.addAndGet(55_000L * 1_000_000L)
+        // Advance past first cooldown (15s) -> failed half-open probe immediately doubles to 30s.
+        now.addAndGet(10_000L * 1_000_000L)
         assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
+        assertEquals(30_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+
+        // 60s -> 120s -> 240s -> capped at 300s.
+        now.addAndGet(30_000L * 1_000_000L)
+        assertEquals(60_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+
+        now.addAndGet(60_000L * 1_000_000L)
         assertEquals(120_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
 
-        // 240s -> 480s -> capped at 600s.
         now.addAndGet(120_000L * 1_000_000L)
         assertEquals(240_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
 
         now.addAndGet(240_000L * 1_000_000L)
-        assertEquals(480_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+        assertEquals(300_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
 
-        now.addAndGet(480_000L * 1_000_000L)
-        assertEquals(600_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
-
-        // Half-open probe success resets streak back to 60s.
-        now.addAndGet(600_000L * 1_000_000L)
+        // Half-open probe success resets streak and strike counter back to healthy state.
+        now.addAndGet(300_000L * 1_000_000L)
         SourceUpstreamGuard.recordSuccess("bilibili", SourceOperationBucket.PLAYBACK)
         assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
-        assertEquals(60_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+        assertEquals(15_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
+    }
+
+    @Test
+    fun `stale half-open state resets to grace strike after prolonged idle`() {
+        val now = AtomicLong(1_000_000_000L)
+        SourceUpstreamGuard.clockNanos = { now.get() }
+
+        SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK)
+        assertEquals(15_000L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK))
+
+        // Advance well beyond cooldown + maxCooldownMs (idle server).
+        now.addAndGet((15_000L + SourceUpstreamGuard.DEFAULT_MAX_COOLDOWN_MS + 10_000L) * 1_000_000L)
+        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK))
+        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
+    }
+
+    @Test
+    fun `cooldown message and failure diagnostics format cleanly`() {
+        assertEquals(LocalizedText.key("error.moemusic.source.cooldown", 1L), SourceUpstreamGuard.cooldownMessage(1L))
+        assertEquals(LocalizedText.key("error.moemusic.source.cooldown", 15L), SourceUpstreamGuard.cooldownMessage(14_100L))
+        assertTrue(SourceUpstreamGuard.isCooldownMessage(SourceUpstreamGuard.cooldownMessage(5_000L)))
+        assertFalse(SourceUpstreamGuard.isRateLimitMessage(SourceUpstreamGuard.cooldownMessage(5_000L)))
+        assertTrue(SourceUpstreamGuard.isRateLimitOrCooldownMessage(SourceUpstreamGuard.cooldownMessage(5_000L)))
+        assertTrue(SourceUpstreamGuard.isRateLimitOrCooldownMessage(SourceUpstreamGuard.rateLimitMessage()))
+
+        val withCause = SourceRateLimitException(IllegalStateException("NCM code=-460: cheating"))
+        val described = SourceUpstreamGuard.describeFailure(withCause, "track='Test' (id=1)")
+        assertTrue(described.contains("track='Test' (id=1)"))
+        assertTrue(described.contains("NCM code=-460: cheating"))
+        assertFalse(described.contains("key(error.moemusic.source.rate_limit)"))
+
+        val bare = SourceRateLimitException()
+        val describedBare = SourceUpstreamGuard.describeFailure(bare)
+        assertTrue(describedBare.contains("no upstream cause/detail attached"))
     }
 
     @Test
@@ -145,8 +225,8 @@ class SourceUpstreamGuardTest {
     @Test
     fun `separate SourceUpstreamGuard instances stay isolated and compute minRemainingCooldownMs`() {
         val now = AtomicLong(5_000_000_000L)
-        val guardA = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 10_000L, maxCooldownMs = 60_000L)
-        val guardB = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 30_000L, maxCooldownMs = 60_000L)
+        val guardA = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 10_000L, maxCooldownMs = 60_000L, tripThreshold = 1)
+        val guardB = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 30_000L, maxCooldownMs = 60_000L, tripThreshold = 1)
 
         guardA.recordRateLimit("bili", SourceOperationBucket.PLAYBACK)
         now.addAndGet(4_000_000_000L)

@@ -375,14 +375,14 @@ class SearchServiceImplTest {
     }
 
     @Test
-    fun `search rate limit opens search circuit breaker without opening playback bucket`() = runBlocking {
+    fun `search rate limit opens search circuit breaker after two hits and returns cooldown message while open`() = runBlocking {
         val calls = AtomicInteger(0)
         val source = object : MusicSource, SearchableMusicSource {
             override val id: String = "rate-limited-search"
 
             override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): UserResult<SearchResult> {
                 calls.incrementAndGet()
-                throw SourceRateLimitException()
+                throw SourceRateLimitException(IllegalStateException("HTTP 429 on search"))
             }
 
             override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution = TODO()
@@ -390,13 +390,20 @@ class SearchServiceImplTest {
 
         val service = SearchServiceImpl(listOf(source))
         val first = service.searchWithOutcome(SearchQuery(query = "test", sourceId = source.id))
-        val second = service.searchWithOutcome(SearchQuery(query = "other", sourceId = source.id))
-
-        assertEquals(1, calls.get(), "second search during cooldown should fast-fail without calling upstream")
+        assertEquals(1, calls.get())
         assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), first.failure)
+        assertFalse(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.SEARCH), "first hit should stay in grace period")
+
+        val second = service.searchWithOutcome(SearchQuery(query = "other", sourceId = source.id))
+        assertEquals(2, calls.get())
         assertEquals(LocalizedText.key("error.moemusic.source.rate_limit"), second.failure)
         assertTrue(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.SEARCH))
         assertFalse(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK))
+
+        val third = service.searchWithOutcome(SearchQuery(query = "third", sourceId = source.id))
+        assertEquals(2, calls.get(), "third search during cooldown should fast-fail without calling upstream")
+        val thirdFailure = third.failure as? LocalizedText.Key
+        assertEquals("error.moemusic.source.cooldown", thirdFailure?.key)
     }
 
     @Test

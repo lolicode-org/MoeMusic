@@ -234,7 +234,7 @@ internal class PlaybackResolver(
                         refreshed.message.debugString(),
                     )
                     RefreshApplyOutcome.Failed(
-                        rateLimited = SourceUpstreamGuard.isRateLimitMessage(refreshed.message),
+                        rateLimited = SourceUpstreamGuard.isRateLimitOrCooldownMessage(refreshed.message),
                         sourceId = sourceId,
                     )
                 }
@@ -286,13 +286,15 @@ internal class PlaybackResolver(
             logger.debug("Reusing cached playback resource for '{}' (source='{}').", track.title, sourceId)
             cachedResolution
         } else {
-            if (upstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK)) {
+            val remainingCooldownMs = upstreamGuard.remainingCooldownMs(sourceId, SourceOperationBucket.PLAYBACK)
+            if (remainingCooldownMs > 0L) {
                 logger.debug(
-                    "Skipping upstream resolve for '{}' (source='{}') while playback circuit breaker is open.",
+                    "Skipping upstream resolve for '{}' (source='{}') while playback circuit breaker is open ({}ms remaining).",
                     track.title,
                     sourceId,
+                    remainingCooldownMs,
                 )
-                return UserResult.Error(SourceUpstreamGuard.rateLimitMessage())
+                return UserResult.Error(SourceUpstreamGuard.cooldownMessage(remainingCooldownMs))
             }
 
             val resolveAction: suspend () -> UserResult<PlaybackResolution> = {
@@ -307,16 +309,40 @@ internal class PlaybackResolver(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    val trackContext = "track='${track.title}' (id=${track.id})"
                     if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                        upstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
+                        val detail = SourceUpstreamGuard.describeFailure(e, trackContext)
+                        upstreamGuard.recordRateLimit(
+                            sourceId = sourceId,
+                            bucket = SourceOperationBucket.PLAYBACK,
+                            operation = "resolve",
+                            reason = detail,
+                        )
+                        logger.debug(
+                            "Playback resolution rate-limited for '{}' (source='{}', id='{}'): {}",
+                            track.title,
+                            sourceId,
+                            track.id,
+                            detail,
+                        )
+                    } else if (UserFacingErrors.isExpected(e)) {
+                        logger.warn(
+                            "Failed to resolve playback resource for '{}' (source='{}', id='{}'): {}",
+                            track.title,
+                            sourceId,
+                            track.id,
+                            SourceUpstreamGuard.describeFailure(e),
+                        )
+                    } else {
+                        logger.error(
+                            "Unexpected error resolving playback resource for '{}' (source='{}', id='{}'): {}",
+                            track.title,
+                            sourceId,
+                            track.id,
+                            e.message,
+                            e,
+                        )
                     }
-                    logger.error(
-                        "Failed to resolve playback resource for '{}' (source='{}'): {}",
-                        track.title,
-                        sourceId,
-                        e.message,
-                        e,
-                    )
                     UserResult.Error(UserFacingErrors.classify(e))
                 }
             }
@@ -361,15 +387,23 @@ internal class PlaybackResolver(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    val trackContext = "track='${track.title}' (id=${resolvedTrack.id})"
                     if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                        upstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
+                        upstreamGuard.recordRateLimit(
+                            sourceId = sourceId,
+                            bucket = SourceOperationBucket.PLAYBACK,
+                            operation = "getTrackInfo(deferred)",
+                            reason = SourceUpstreamGuard.describeFailure(e, trackContext),
+                        )
+                    } else {
+                        logger.warn(
+                            "Ignoring metadata refresh exception for '{}' (source='{}', id='{}'): {}",
+                            track.title,
+                            sourceId,
+                            resolvedTrack.id,
+                            SourceUpstreamGuard.describeFailure(e),
+                        )
                     }
-                    logger.warn(
-                        "Ignoring metadata refresh exception for '{}' (source='{}'): {}",
-                        track.title,
-                        sourceId,
-                        e.message,
-                    )
                     UserResult.Error(UserFacingErrors.classify(e))
                 }
                 when (metadata) {
@@ -381,14 +415,21 @@ internal class PlaybackResolver(
 
                     is UserResult.Error -> {
                         if (SourceUpstreamGuard.isRateLimitMessage(metadata.message)) {
-                            upstreamGuard.recordRateLimit(sourceId, SourceOperationBucket.PLAYBACK)
+                            upstreamGuard.recordRateLimit(
+                                sourceId = sourceId,
+                                bucket = SourceOperationBucket.PLAYBACK,
+                                operation = "getTrackInfo(deferred)",
+                                reason = "track='${track.title}' (id=${resolvedTrack.id}) | source returned error.moemusic.source.rate_limit",
+                            )
+                        } else {
+                            logger.warn(
+                                "Ignoring metadata refresh failure for '{}' (source='{}', id='{}'): {}",
+                                track.title,
+                                sourceId,
+                                resolvedTrack.id,
+                                metadata.message.debugString(),
+                            )
                         }
-                        logger.warn(
-                            "Ignoring metadata refresh failure for '{}' (source='{}'): {}",
-                            track.title,
-                            sourceId,
-                            metadata.message.debugString(),
-                        )
                         resolvedTrack.copy { lyricsFetched = true }
                     }
                 }

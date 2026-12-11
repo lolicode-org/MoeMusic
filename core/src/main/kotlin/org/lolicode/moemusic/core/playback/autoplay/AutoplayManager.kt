@@ -9,6 +9,7 @@ import org.lolicode.moemusic.api.MusicSource
 import org.lolicode.moemusic.api.model.TrackInfo
 import org.lolicode.moemusic.core.config.AutoplayConfig
 import org.lolicode.moemusic.core.contentfilter.ContentFilterRuntime
+import org.lolicode.moemusic.core.error.UserFacingErrors
 import org.lolicode.moemusic.core.playback.TrackQueue
 import org.lolicode.moemusic.core.source.SourceOperationBucket
 import org.lolicode.moemusic.core.source.SourceUpstreamGuard
@@ -313,12 +314,26 @@ class AutoplayManager(
                     throw e
                 } catch (e: Exception) {
                     if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                        upstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                        upstreamGuard.recordRateLimit(
+                            sourceId = source.id,
+                            bucket = SourceOperationBucket.PLAYBACK,
+                            operation = "getAutoplayTracks",
+                            reason = SourceUpstreamGuard.describeFailure(e),
+                        )
+                    } else if (UserFacingErrors.isExpected(e)) {
+                        logger.warn(
+                            "AutoplayManager: source '{}' failed during getAutoplayTracks(): {}",
+                            source.id,
+                            SourceUpstreamGuard.describeFailure(e),
+                        )
+                    } else {
+                        logger.warn(
+                            "AutoplayManager: source '{}' threw during getAutoplayTracks(): {}",
+                            source.id,
+                            e.message,
+                            e,
+                        )
                     }
-                    logger.warn(
-                        "AutoplayManager: source '{}' threw during getAutoplayTracks(): {}",
-                        source.id, e.message,
-                    )
                     emptyList()
                 }
                 collected += tracks

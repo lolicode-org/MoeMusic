@@ -188,6 +188,7 @@ class ServerPlaybackController internal constructor(
 
     internal var minRecoveryDelayMs: Long = DEFAULT_MIN_RECOVERY_DELAY_MS
     internal var recoveryBufferMs: Long = DEFAULT_RECOVERY_BUFFER_MS
+    internal var graceRetryDelayMs: Long = DEFAULT_GRACE_RETRY_DELAY_MS
 
     override val isSkipInFlight: Boolean
         get() = advancingGeneration != null
@@ -1172,6 +1173,7 @@ class ServerPlaybackController internal constructor(
     ): Boolean {
         val startingFromStopped = synchronized(stateLock) { currentContext == null }
         val deferredSourcesThisPass = HashSet<String>()
+        val graceRetriedSourcesThisPass = HashSet<String>()
 
         repeat(MAX_START_ATTEMPTS) {
             if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) return false
@@ -1190,38 +1192,14 @@ class ServerPlaybackController internal constructor(
                 return false
             }
 
-            val resolvedTrack = try {
-                when (val result = resolver.resolve(next.track)) {
-                    is UserResult.Success -> result.value
-                    is UserResult.Error -> {
-                        synchronized(stateLock) {
-                            inFlightNextTrack = null
-                        }
-                        val isRateLimited = SourceUpstreamGuard.isRateLimitMessage(result.message)
-                        logger.warn(
-                            "Skipping unplayable track '{}' while selecting the next track: {}",
-                            next.track.title,
-                            result.message.debugString(),
-                        )
-                        playFailed(
-                            track = next.track,
-                            fromAutoplay = next.source == TrackQueue.NextTrack.Source.AUTOPLAY,
-                            reason = result.message,
-                        )
-                        if (isRateLimited) {
-                            next.track.sourceId?.let { deferredSourcesThisPass += it }
-                            if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) {
-                                // Preserve the rate-limited user track at the front of the queue so
-                                // it plays automatically once cooldown expires.
-                                requeueIfUserTrack(next)
-                                notifyUserQueueTrackDeferred(next, result.message)
-                            }
-                        } else {
-                            notifyUserQueueTrackSkipped(next, result.message)
-                        }
-                        return@repeat
-                    }
-                }
+            val resolveOutcome = try {
+                resolveWithGraceRetry(
+                    next = next,
+                    generation = generation,
+                    requireAutoStartPermission = requireAutoStartPermission,
+                    startingFromStopped = startingFromStopped,
+                    graceRetriedSourcesThisPass = graceRetriedSourcesThisPass,
+                )
             } catch (e: CancellationException) {
                 synchronized(stateLock) {
                     if (inFlightNextTrack === next) {
@@ -1237,6 +1215,66 @@ class ServerPlaybackController internal constructor(
                     }
                 }
                 throw t
+            }
+
+            val resolvedTrack = when (resolveOutcome) {
+                ResolveAttemptOutcome.Aborted -> {
+                    synchronized(stateLock) {
+                        if (inFlightNextTrack === next) {
+                            inFlightNextTrack = null
+                        }
+                    }
+                    requeueIfUserTrack(next)
+                    return false
+                }
+
+                is ResolveAttemptOutcome.Failed -> {
+                    synchronized(stateLock) {
+                        inFlightNextTrack = null
+                    }
+                    val failureMessage = resolveOutcome.message
+                    val isRateLimited = SourceUpstreamGuard.isRateLimitOrCooldownMessage(failureMessage)
+                    val sourceId = next.track.sourceId
+                    val remainingCooldownMs = sourceId?.let {
+                        upstreamGuard.remainingCooldownMs(it, SourceOperationBucket.PLAYBACK)
+                    } ?: 0L
+                    if (isRateLimited) {
+                        logger.warn(
+                            "Deferring track '{}' (source='{}', id='{}') due to upstream rate limit / cooldown (remainingCooldownMs={}).",
+                            next.track.title,
+                            sourceId.orEmpty(),
+                            next.track.id,
+                            remainingCooldownMs,
+                        )
+                    } else {
+                        logger.warn(
+                            "Skipping unplayable track '{}' (source='{}', id='{}') while selecting the next track: {}",
+                            next.track.title,
+                            sourceId.orEmpty(),
+                            next.track.id,
+                            failureMessage.debugString(),
+                        )
+                    }
+                    playFailed(
+                        track = next.track,
+                        fromAutoplay = next.source == TrackQueue.NextTrack.Source.AUTOPLAY,
+                        reason = failureMessage,
+                    )
+                    if (isRateLimited) {
+                        sourceId?.let { deferredSourcesThisPass += it }
+                        if (next.source == TrackQueue.NextTrack.Source.USER_QUEUE) {
+                            // Preserve the rate-limited user track at the front of the queue so
+                            // it plays automatically once cooldown expires.
+                            requeueIfUserTrack(next)
+                            notifyUserQueueTrackDeferred(next, deferredNoticeReason(failureMessage, remainingCooldownMs))
+                        }
+                    } else {
+                        notifyUserQueueTrackSkipped(next, failureMessage)
+                    }
+                    return@repeat
+                }
+
+                is ResolveAttemptOutcome.Resolved -> resolveOutcome.value
             }
 
             if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) {
@@ -1439,6 +1477,60 @@ class ServerPlaybackController internal constructor(
         onUserQueueTrackSkipped?.invoke(next.track, reason)
     }
 
+    private suspend fun resolveWithGraceRetry(
+        next: TrackQueue.NextTrack,
+        generation: Long,
+        requireAutoStartPermission: Boolean,
+        startingFromStopped: Boolean,
+        graceRetriedSourcesThisPass: MutableSet<String>,
+    ): ResolveAttemptOutcome {
+        while (true) {
+            when (val result = resolver.resolve(next.track)) {
+                is UserResult.Success -> return ResolveAttemptOutcome.Resolved(result.value)
+                is UserResult.Error -> {
+                    val sourceId = next.track.sourceId
+                    val isUpstreamRateLimit = SourceUpstreamGuard.isRateLimitMessage(result.message)
+                    // When the first upstream rate-limit hit only consumed a grace strike and did
+                    // not open the circuit breaker yet, retry once after a short delay so sporadic
+                    // false positives (e.g. anti-bot glitches) recover without interrupting playback.
+                    val canGraceRetry = isUpstreamRateLimit &&
+                        sourceId != null &&
+                        !upstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK) &&
+                        graceRetriedSourcesThisPass.add(sourceId)
+                    if (!canGraceRetry) {
+                        return ResolveAttemptOutcome.Failed(result.message)
+                    }
+                    val retryDelayMs = graceRetryDelayMs.coerceAtLeast(0L)
+                    logger.info(
+                        "Retrying track '{}' (source='{}', id='{}') once in {}ms after single upstream rate-limit hit (breaker still closed).",
+                        next.track.title,
+                        sourceId,
+                        next.track.id,
+                        retryDelayMs,
+                    )
+                    if (retryDelayMs > 0L) {
+                        delay(retryDelayMs.milliseconds)
+                    }
+                    if (!canContinueStart(generation, requireAutoStartPermission, startingFromStopped)) {
+                        return ResolveAttemptOutcome.Aborted
+                    }
+                }
+            }
+        }
+    }
+
+    private fun deferredNoticeReason(
+        failureMessage: LocalizedText,
+        remainingCooldownMs: Long,
+    ): LocalizedText? = when {
+        remainingCooldownMs > 0L -> LocalizedText.key(
+            "action.moemusic.playback.retry_in_seconds",
+            SourceUpstreamGuard.cooldownSeconds(remainingCooldownMs),
+        )
+        SourceUpstreamGuard.isRateLimitOrCooldownMessage(failureMessage) -> null
+        else -> failureMessage
+    }
+
     private fun notifyUserQueueTrackDeferred(next: TrackQueue.NextTrack, reason: LocalizedText?) {
         if (next.source != TrackQueue.NextTrack.Source.USER_QUEUE) return
         onUserQueueTrackDeferred?.invoke(next.track, reason)
@@ -1550,6 +1642,18 @@ class ServerPlaybackController internal constructor(
         BLOCKED_BY_MANUAL_STOP,
     }
 
+    private sealed interface ResolveAttemptOutcome {
+        data class Resolved(
+            val value: ResolvedPlayback,
+        ) : ResolveAttemptOutcome
+
+        data class Failed(
+            val message: LocalizedText,
+        ) : ResolveAttemptOutcome
+
+        data object Aborted : ResolveAttemptOutcome
+    }
+
     private sealed interface PlayInternalResult {
         data object Started : PlayInternalResult
 
@@ -1579,6 +1683,7 @@ class ServerPlaybackController internal constructor(
         const val MAX_START_ATTEMPTS = 16
         const val DEFAULT_MIN_RECOVERY_DELAY_MS = 1_000L
         const val DEFAULT_RECOVERY_BUFFER_MS = 200L
+        const val DEFAULT_GRACE_RETRY_DELAY_MS = 1_000L
     }
 }
 

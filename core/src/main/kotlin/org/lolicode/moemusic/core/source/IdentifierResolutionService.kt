@@ -63,7 +63,12 @@ class IdentifierResolutionService(
                     throw e
                 } catch (e: Exception) {
                     if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                        SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                        SourceUpstreamGuard.recordRateLimit(
+                            sourceId = source.id,
+                            bucket = SourceOperationBucket.PLAYBACK,
+                            operation = "resolveIdentifier",
+                            reason = SourceUpstreamGuard.describeFailure(e, "identifier='$input'"),
+                        )
                     }
                     throw e
                 }
@@ -110,7 +115,12 @@ class IdentifierResolutionService(
                     }
                     is IdentifierResolutionResult.Blocked -> {
                         if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
-                            SourceUpstreamGuard.recordRateLimit(source.id, SourceOperationBucket.PLAYBACK)
+                            SourceUpstreamGuard.recordRateLimit(
+                                sourceId = source.id,
+                                bucket = SourceOperationBucket.PLAYBACK,
+                                operation = "resolveIdentifier",
+                                reason = "identifier='$input' | source returned Blocked(error.moemusic.source.rate_limit)",
+                            )
                         }
                         return complete(
                             input,
