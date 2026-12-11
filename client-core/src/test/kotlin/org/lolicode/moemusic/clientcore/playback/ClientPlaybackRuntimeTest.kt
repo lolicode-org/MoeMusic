@@ -16,6 +16,7 @@ import org.lolicode.moemusic.core.protocol.PacketId
 import org.lolicode.moemusic.core.protocol.PacketIds
 import org.lolicode.moemusic.core.protocol.proto.*
 import org.lolicode.moemusic.core.transport.FramedPayloadCodec
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 import org.lolicode.moemusic.core.protocol.proto.SearchSourceInfo as SearchSourceInfoProto
@@ -401,7 +402,7 @@ class ClientPlaybackRuntimeTest {
         harness.runtime.handlePlaybackSnapshotPush(playbackPush(trackId = "track-1", title = "Track One"))
 
         harness.platform.audio.failLast(ClientAudioFailure.network("temporary network timeout"))
-        delay(25L.milliseconds)
+        assertTrue(awaitCondition { harness.platform.audio.plays.size >= 2 }, "retryable failure should replay track")
 
         assertNotNull(harness.runtime.currentContext)
         assertEquals("track-1", harness.runtime.currentContext?.track?.id)
@@ -477,7 +478,7 @@ class ClientPlaybackRuntimeTest {
         retryable.runtime.handlePlaybackSnapshotPush(playbackPush(trackId = "track-1", title = "Track One"))
 
         retryable.platform.audio.failLast(ClientAudioFailure.httpStatus("HTTP 503", 503))
-        delay(25L.milliseconds)
+        assertTrue(awaitCondition { retryable.platform.audio.plays.size >= 2 }, "HTTP 503 should trigger retry playback")
 
         assertEquals(2, retryable.platform.audio.plays.size)
         assertEquals(1, retryable.listener.localPlaybackRetryingMessages.size)
@@ -810,7 +811,7 @@ class ClientPlaybackRuntimeTest {
     }
 
     @Test
-    fun `handleQueueClearResponse completes pending deferred and notifies listener`() {
+    fun `handleQueueClearResponse completes pending deferred and notifies listener`() = runBlocking {
         val harness = harness()
         harness.acceptWelcome()
 
@@ -830,9 +831,18 @@ class ClientPlaybackRuntimeTest {
         harness.runtime.handleQueueClearResponse(response)
 
         assertTrue(deferred.isCompleted)
-        assertEquals(4, deferred.getCompleted().removed_count)
+        assertEquals(4, deferred.await().removed_count)
         assertEquals(listOf(response), harness.listener.queueClearResponses)
         assertEquals(response, harness.runtime.lastQueueClearResponse)
+    }
+
+    private suspend fun awaitCondition(timeoutMs: Long = 1_000L, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            delay(5L.milliseconds)
+        }
+        return condition()
     }
 
     private fun harness(
@@ -882,8 +892,8 @@ class ClientPlaybackRuntimeTest {
         val searchResponses = mutableListOf<SearchResponse>()
         val uiBootstrapResponses = mutableListOf<UiBootstrapResponse>()
         val queueClearResponses = mutableListOf<QueueClearResponse>()
-        val localPlaybackRetryingMessages = mutableListOf<String>()
-        val localPlaybackFailedMessages = mutableListOf<String>()
+        val localPlaybackRetryingMessages = CopyOnWriteArrayList<String>()
+        val localPlaybackFailedMessages = CopyOnWriteArrayList<String>()
         var snapshotsApplied = 0
         var playbackStateChanges = 0
 
@@ -932,8 +942,8 @@ class ClientPlaybackRuntimeTest {
         override var clientProtocolVersion: Int = MoeMusicProtocol.VERSION
         override val audio = FakeAudio()
         val sentPackets = mutableListOf<SentPacket>()
-        val localPlaybackFailedWarnings = mutableListOf<String>()
-        val localPlaybackFailureFinals = mutableListOf<Pair<TrackInfo, String>>()
+        val localPlaybackFailedWarnings = CopyOnWriteArrayList<String>()
+        val localPlaybackFailureFinals = CopyOnWriteArrayList<Pair<TrackInfo, String>>()
         var finalFailureHandler: (TrackInfo, String) -> Unit = { _, _ -> }
         var connected = true
         var stoppedBlockedSounds = false
@@ -983,10 +993,10 @@ class ClientPlaybackRuntimeTest {
             val onError: (ClientAudioFailure) -> Unit,
         )
 
-        val plays = mutableListOf<Play>()
-        val normalizationGains = mutableListOf<Float>()
-        var paused = false
-        var stopped = false
+        val plays = CopyOnWriteArrayList<Play>()
+        val normalizationGains = CopyOnWriteArrayList<Float>()
+        @Volatile var paused = false
+        @Volatile var stopped = false
 
         override fun play(playback: PlaybackResource, seekMs: Long, onError: (ClientAudioFailure) -> Unit) {
             plays += Play(playback, seekMs, onError)
