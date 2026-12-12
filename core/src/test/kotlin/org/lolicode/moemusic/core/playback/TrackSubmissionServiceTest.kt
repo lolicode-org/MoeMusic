@@ -565,29 +565,21 @@ class TrackSubmissionServiceTest {
             val controller = freshController()
             val service = TrackSubmissionService(controller)
 
-            // First hit: grace strike (returns upstream rate_limit, breaker still closed).
+            // First hit opens PLAYBACK breaker immediately and surfaces upstream rate_limit.
             val firstError = assertFailsWith<UserFacingException> {
                 service.submitBySourceAndId(source.id, "t-1", null)
             }
             assertEquals("error.moemusic.source.rate_limit", (firstError.userMessage as LocalizedText.Key).key)
             assertEquals(1, getTrackInfoCalls.get())
-            assertFalse(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK))
-
-            // Second hit: opens PLAYBACK breaker.
-            val secondError = assertFailsWith<UserFacingException> {
-                service.submitBySourceAndId(source.id, "t-2", null)
-            }
-            assertEquals("error.moemusic.source.rate_limit", (secondError.userMessage as LocalizedText.Key).key)
-            assertEquals(2, getTrackInfoCalls.get())
             assertTrue(SourceUpstreamGuard.isOpen(source.id, SourceOperationBucket.PLAYBACK))
 
             // Subsequent submitBySourceAndId and submitBySelection fast-fail locally with cooldown message.
             val cooldownTrackError = assertFailsWith<SourceException> {
-                service.submitBySourceAndId(source.id, "t-3", null)
+                service.submitBySourceAndId(source.id, "t-2", null)
             }
             val cooldownTrackKey = assertIs<LocalizedText.Key>(cooldownTrackError.userMessage)
             assertEquals("error.moemusic.source.cooldown", cooldownTrackKey.key)
-            assertEquals(2, getTrackInfoCalls.get(), "cooldown fast-fail must not call upstream getTrackInfo")
+            assertEquals(1, getTrackInfoCalls.get(), "cooldown fast-fail must not call upstream getTrackInfo")
 
             val cooldownSelError = assertFailsWith<SourceException> {
                 service.submitBySelection(source.id, "sel-1", null)

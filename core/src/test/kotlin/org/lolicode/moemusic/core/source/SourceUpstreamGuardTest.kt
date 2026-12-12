@@ -31,28 +31,17 @@ class SourceUpstreamGuardTest {
     }
 
     @Test
-    fun `search and playback buckets stay isolated per source and require two strikes before opening`() {
+    fun `search and playback buckets stay isolated per source`() {
         val now = AtomicLong(1_000_000_000L)
         SourceUpstreamGuard.clockNanos = { now.get() }
 
-        // First strike is a grace strike — breaker remains closed.
-        val firstCooldown = SourceUpstreamGuard.recordRateLimit(
-            sourceId = "bilibili",
-            bucket = SourceOperationBucket.SEARCH,
-            operation = "search",
-            reason = "HTTP 412",
-        )
-        assertEquals(0L, firstCooldown)
-        assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.SEARCH))
-
-        // Second strike within window opens SEARCH bucket only.
-        now.addAndGet(5_000L * 1_000_000L)
         val cooldown = SourceUpstreamGuard.recordRateLimit(
             sourceId = "bilibili",
             bucket = SourceOperationBucket.SEARCH,
             operation = "search",
             reason = "HTTP 412",
         )
+
         assertEquals(SourceUpstreamGuard.DEFAULT_BASE_COOLDOWN_MS, cooldown)
         assertTrue(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.SEARCH))
         assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
@@ -60,33 +49,10 @@ class SourceUpstreamGuardTest {
     }
 
     @Test
-    fun `grace strike expires outside strike window and clears on success`() {
-        val now = AtomicLong(1_000_000_000L)
-        SourceUpstreamGuard.clockNanos = { now.get() }
-
-        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK, "resolve", "code=-460"))
-        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
-
-        // Advancing beyond the 30s strike window resets the grace strike.
-        now.addAndGet((SourceUpstreamGuard.DEFAULT_STRIKE_WINDOW_MS + 1_000L) * 1_000_000L)
-        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK, "resolve", "code=-460"))
-        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
-
-        // A success clears the grace strike so a subsequent single hit stays in grace period.
-        SourceUpstreamGuard.recordSuccess("ncm", SourceOperationBucket.PLAYBACK)
-        now.addAndGet(1_000L * 1_000_000L)
-        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK, "resolve", "code=-460"))
-        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
-    }
-
-    @Test
     fun `exponential backoff escalates on half-open failures and ignores concurrent in-flight bursts`() {
         val now = AtomicLong(1_000_000_000L)
         SourceUpstreamGuard.clockNanos = { now.get() }
 
-        // Two hits within window open at 15s.
-        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
-        now.addAndGet(1_000L * 1_000_000L)
         assertEquals(15_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
 
         // Concurrent in-flight failure during the same open window must not double the streak.
@@ -94,7 +60,7 @@ class SourceUpstreamGuardTest {
         val remaining = SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK)
         assertEquals(10_000L, remaining)
 
-        // Advance past first cooldown (15s) -> failed half-open probe immediately doubles to 30s.
+        // Advance past first cooldown (15s) -> next probe failure doubles to 30s.
         now.addAndGet(10_000L * 1_000_000L)
         assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
         assertEquals(30_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
@@ -112,26 +78,23 @@ class SourceUpstreamGuardTest {
         now.addAndGet(240_000L * 1_000_000L)
         assertEquals(300_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
 
-        // Half-open probe success resets streak and strike counter back to healthy state.
+        // Half-open probe success resets streak back to 15s.
         now.addAndGet(300_000L * 1_000_000L)
         SourceUpstreamGuard.recordSuccess("bilibili", SourceOperationBucket.PLAYBACK)
         assertFalse(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
-        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
         assertEquals(15_000L, SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK))
     }
 
     @Test
-    fun `stale half-open state resets to grace strike after prolonged idle`() {
+    fun `stale half-open state resets streak back to base cooldown after prolonged idle`() {
         val now = AtomicLong(1_000_000_000L)
         SourceUpstreamGuard.clockNanos = { now.get() }
 
-        SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK)
         assertEquals(15_000L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK))
 
         // Advance well beyond cooldown + maxCooldownMs (idle server).
         now.addAndGet((15_000L + SourceUpstreamGuard.DEFAULT_MAX_COOLDOWN_MS + 10_000L) * 1_000_000L)
-        assertEquals(0L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK))
-        assertFalse(SourceUpstreamGuard.isOpen("ncm", SourceOperationBucket.PLAYBACK))
+        assertEquals(15_000L, SourceUpstreamGuard.recordRateLimit("ncm", SourceOperationBucket.PLAYBACK))
     }
 
     @Test
@@ -225,8 +188,8 @@ class SourceUpstreamGuardTest {
     @Test
     fun `separate SourceUpstreamGuard instances stay isolated and compute minRemainingCooldownMs`() {
         val now = AtomicLong(5_000_000_000L)
-        val guardA = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 10_000L, maxCooldownMs = 60_000L, tripThreshold = 1)
-        val guardB = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 30_000L, maxCooldownMs = 60_000L, tripThreshold = 1)
+        val guardA = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 10_000L, maxCooldownMs = 60_000L)
+        val guardB = SourceUpstreamGuard(clockNanos = { now.get() }, baseCooldownMs = 30_000L, maxCooldownMs = 60_000L)
 
         guardA.recordRateLimit("bili", SourceOperationBucket.PLAYBACK)
         now.addAndGet(4_000_000_000L)

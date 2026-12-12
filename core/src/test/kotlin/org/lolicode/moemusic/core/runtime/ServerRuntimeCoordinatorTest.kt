@@ -169,7 +169,6 @@ class ServerRuntimeCoordinatorTest {
                 pluginServicesFactory = { _, _, _ -> testPluginServices },
             )
             SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK)
-            SourceUpstreamGuard.recordRateLimit("bilibili", SourceOperationBucket.PLAYBACK)
             assertTrue(SourceUpstreamGuard.isOpen("bilibili", SourceOperationBucket.PLAYBACK))
 
             ServerRuntimeCoordinator.reloadServerConfigFromDisk()
@@ -237,8 +236,6 @@ class ServerRuntimeCoordinatorTest {
 
             // PluginManager.notifyConfigChanged clears both playback cache and that plugin's breaker.
             SourceUpstreamGuard.recordRateLimit("live-cache-source", SourceOperationBucket.PLAYBACK)
-            SourceUpstreamGuard.recordRateLimit("live-cache-source", SourceOperationBucket.PLAYBACK)
-            SourceUpstreamGuard.recordRateLimit("other-source", SourceOperationBucket.PLAYBACK)
             SourceUpstreamGuard.recordRateLimit("other-source", SourceOperationBucket.PLAYBACK)
             PluginManager.notifyConfigChanged(plugin.id, LiveCacheConfig(playlistId = "updated"))
             assertFalse(SourceUpstreamGuard.isOpen("live-cache-source", SourceOperationBucket.PLAYBACK))
@@ -366,7 +363,6 @@ class ServerRuntimeCoordinatorTest {
             )
             ServerRuntimeCoordinator.ensureNativeAudienceLease()
             val ctrl = ServerRuntimeCoordinator.playbackController
-            ctrl.graceRetryDelayMs = 20L
             ctrl.enqueueAndPlay(TrackInfo("deferred-1", "Deferred 1", emptyList(), 60_000L) { sourceId = "reload-wake-source" })
 
             val rlDeadline = System.currentTimeMillis() + 2_000L

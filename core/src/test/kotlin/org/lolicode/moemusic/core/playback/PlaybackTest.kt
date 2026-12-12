@@ -656,7 +656,6 @@ class TrackQueueTest {
             }
 
             SourceUpstreamGuard.recordRateLimit(blockedSource.id, SourceOperationBucket.PLAYBACK)
-            SourceUpstreamGuard.recordRateLimit(blockedSource.id, SourceOperationBucket.PLAYBACK)
             val manager = AutoplayManager(
                 config = AutoplayConfig(enabled = true, maxTracksPerSource = 10),
                 scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
@@ -2054,51 +2053,7 @@ class ServerPlaybackControllerTest {
     }
 
     @Test
-    fun `single transient rate limit recovers via grace retry without opening breaker or emitting deferred notice`() {
-        val sourceId = "transient-rate-limit-source"
-        val resolveCalls = AtomicInteger(0)
-        val skippedTracks = CopyOnWriteArrayList<String>()
-        val deferredTracks = CopyOnWriteArrayList<Pair<String, LocalizedText?>>()
-        val source = object : MusicSource {
-            override val id: String = sourceId
-            override val supportsDeferredMetadataRefresh: Boolean = false
-
-            override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
-                val attempt = resolveCalls.incrementAndGet()
-                if (attempt == 1) {
-                    throw SourceRateLimitException(IllegalStateException("NCM code=-460: cheating"))
-                }
-                return PlaybackResolution(PlaybackResource("https://cdn.example.com/${track.id}.mp3"))
-            }
-        }
-        PluginManager.musicSources += source
-        try {
-            val queue = TrackQueue()
-            queue.enqueueUser(SAMPLE_TRACK.copy { id = "rl-transient"; this.sourceId = sourceId })
-            val ctrl = ServerPlaybackController(
-                channel = CapturingChannel(),
-                queue = queue,
-                eventBus = EventBusImpl(),
-                onUserQueueTrackSkipped = { track, _ -> skippedTracks += track.id },
-                onUserQueueTrackDeferred = { track, reason -> deferredTracks += track.id to reason },
-                hasAudience = { false },
-            ).apply {
-                graceRetryDelayMs = 10L
-            }
-
-            ctrl.startNextIfStopped()
-            assertTrue(awaitCondition(timeoutMs = 1_500) { ctrl.currentContext?.track?.id == "rl-transient" })
-            assertEquals(2, resolveCalls.get())
-            assertEquals(emptyList(), skippedTracks)
-            assertEquals(emptyList(), deferredTracks, "single transient hit that recovers must not emit deferred notice")
-            assertFalse(SourceUpstreamGuard.isOpen(sourceId, SourceOperationBucket.PLAYBACK))
-        } finally {
-            PluginManager.musicSources -= source
-        }
-    }
-
-    @Test
-    fun `startNextPlayableTrack aborts after grace retry on persistent rate limit and preserves full user queue`() {
+    fun `startNextPlayableTrack aborts immediately on rate limit and preserves full user queue`() {
         val sourceId = "rate-limit-queue-source"
         val resolveCalls = AtomicInteger(0)
         val skippedTracks = CopyOnWriteArrayList<String>()
@@ -2126,15 +2081,13 @@ class ServerPlaybackControllerTest {
                 onUserQueueTrackSkipped = { track, _ -> skippedTracks += track.id },
                 onUserQueueTrackDeferred = { track, reason -> deferredTracks += track.id to reason },
                 hasAudience = { false },
-            ).apply {
-                graceRetryDelayMs = 10L
-            }
+            )
 
             ctrl.startNextIfStopped()
-            assertTrue(awaitCondition(timeoutMs = 1_500) { resolveCalls.get() >= 2 && !ctrl.isSkipInFlight })
+            assertTrue(awaitCondition(timeoutMs = 1_500) { resolveCalls.get() >= 1 && !ctrl.isSkipInFlight })
             Thread.sleep(150)
 
-            assertEquals(2, resolveCalls.get(), "persistent rate-limited source should do 1 grace retry then trip breaker instead of burning through the queue")
+            assertEquals(1, resolveCalls.get(), "rate-limited source must abort immediately without core-side retries")
             assertEquals(
                 listOf("rl-0", "rl-1", "rl-2", "rl-3", "rl-4"),
                 queue.userQueueSnapshot().map { it.id },
@@ -2184,11 +2137,10 @@ class ServerPlaybackControllerTest {
             queue.enqueueUser(SAMPLE_TRACK.copy { id = "bad-1"; sourceId = limitedId })
             queue.enqueueUser(SAMPLE_TRACK.copy { id = "good-1"; sourceId = healthyId })
             val (ctrl, _) = freshController(queue)
-            ctrl.graceRetryDelayMs = 10L
 
             ctrl.startNextIfStopped()
             assertTrue(awaitCondition(timeoutMs = 1_500) { ctrl.currentContext?.track?.id == "good-1" })
-            assertEquals(2, limitedCalls.get())
+            assertEquals(1, limitedCalls.get())
             assertEquals(1, healthyCalls.get())
             assertTrue(SourceUpstreamGuard.isOpen(limitedId, SourceOperationBucket.PLAYBACK))
             assertFalse(SourceUpstreamGuard.isOpen(healthyId, SourceOperationBucket.PLAYBACK))
@@ -2368,17 +2320,16 @@ class ServerPlaybackControllerTest {
             assertEquals(0, nonAutoplayCalls.get(), "non-autoplay source must not be polled during refetch")
 
             val (ctrl, _) = freshController(queue)
-            ctrl.graceRetryDelayMs = 10L
             try {
                 ctrl.startNextIfStopped()
                 assertTrue(awaitCondition(timeoutMs = 1_500) {
-                    resolveCalls.get() == 2 &&
+                    resolveCalls.get() == 1 &&
                         !ctrl.isSkipInFlight &&
                         SourceUpstreamGuard.isOpen("autoplay-only-source", SourceOperationBucket.PLAYBACK)
                 })
                 Thread.sleep(150)
 
-                assertEquals(2, resolveCalls.get(), "controller must stop after grace retry trips breaker when only HttpMusicSource/non-autoplay sources remain healthy")
+                assertEquals(1, resolveCalls.get(), "controller must stop immediately instead of retrying when only HttpMusicSource/non-autoplay sources remain healthy")
                 assertEquals(1, autoplayCalls.get(), "AutoplayManager must not trigger redundant refetches because HttpMusicSource is registered")
                 assertEquals(0, nonAutoplayCalls.get())
                 assertNull(queue.nextTrack())
@@ -2518,11 +2469,10 @@ class ServerPlaybackControllerTest {
             queue.enqueueUser(SAMPLE_TRACK.copy { id = "good-1"; sourceId = healthyId })
             queue.enqueueUser(SAMPLE_TRACK.copy { id = "good-2"; sourceId = healthyId })
             val (ctrl, _) = freshController(queue)
-            ctrl.graceRetryDelayMs = 10L
 
             ctrl.startNextIfStopped()
             assertTrue(awaitCondition(timeoutMs = 1_500) { ctrl.currentContext?.track?.id == "good-1" })
-            assertEquals(2, limitedCalls.get())
+            assertEquals(1, limitedCalls.get())
             assertEquals(1, healthyCalls.get())
             assertEquals(
                 listOf("bad-1", "bad-2", "bad-3", "good-2"),
@@ -2533,7 +2483,7 @@ class ServerPlaybackControllerTest {
             // Subsequent skip while source is still cooled down must NOT drop bad-1 either.
             ctrl.skip()
             assertTrue(awaitCondition(timeoutMs = 1_500) { ctrl.currentContext?.track?.id == "good-2" })
-            assertEquals(2, limitedCalls.get())
+            assertEquals(1, limitedCalls.get())
             assertEquals(2, healthyCalls.get())
             assertEquals(
                 listOf("bad-1", "bad-2", "bad-3"),
@@ -2648,7 +2598,6 @@ class ServerPlaybackControllerTest {
         }
         PluginManager.musicSources += healthySource
         SourceUpstreamGuard.recordRateLimit(limitedId, SourceOperationBucket.PLAYBACK)
-        SourceUpstreamGuard.recordRateLimit(limitedId, SourceOperationBucket.PLAYBACK)
         try {
             val queue = TrackQueue()
             repeat(20) { idx ->
@@ -2688,9 +2637,7 @@ class ServerPlaybackControllerTest {
                 queue = queue,
                 eventBus = EventBusImpl(),
                 hasAudience = { false },
-            ).apply {
-                graceRetryDelayMs = 10L
-            }
+            )
 
             ctrl.startNextIfStopped()
             assertTrue(awaitCondition(timeoutMs = 1_500) { SourceUpstreamGuard.isOpen(limitedId, SourceOperationBucket.PLAYBACK) && !ctrl.isSkipInFlight })
@@ -2728,7 +2675,6 @@ class ServerPlaybackControllerTest {
             }
             queue.enqueueUser(SAMPLE_TRACK.copy { id = "bad-1"; sourceId = limitedId })
             val (ctrl, _) = freshController(queue)
-            ctrl.graceRetryDelayMs = 10L
 
             // bad-1 hits rate limit -> stays queued while healthy autoplay steps in.
             ctrl.startNextIfStopped()
@@ -2768,7 +2714,7 @@ class ServerPlaybackControllerTest {
             override val supportsDeferredMetadataRefresh: Boolean = false
             override suspend fun resolve(track: TrackInfo, submitter: MoeMusicUser?): PlaybackResolution {
                 val attempt = attempts.incrementAndGet()
-                if (attempt <= 2) {
+                if (attempt == 1) {
                     throw SourceRateLimitException()
                 }
                 return PlaybackResolution(PlaybackResource("https://cdn.example.com/${track.id}-ok.mp3"))
@@ -2792,12 +2738,11 @@ class ServerPlaybackControllerTest {
             ).apply {
                 minRecoveryDelayMs = 20L
                 recoveryBufferMs = 20L
-                graceRetryDelayMs = 10L
             }
 
             ctrl.startNextIfStopped()
             assertTrue(awaitCondition(timeoutMs = 2_000) { ctrl.currentContext?.track?.id == "recover-1" })
-            assertEquals(3, attempts.get())
+            assertEquals(2, attempts.get())
             assertEquals(0, queue.userQueueSize())
             ctrl.cancelBackgroundJobs()
         } finally {
@@ -2834,16 +2779,15 @@ class ServerPlaybackControllerTest {
         ).apply {
             minRecoveryDelayMs = 20L
             recoveryBufferMs = 20L
-            graceRetryDelayMs = 10L
         }
         try {
             ctrl.startNextIfStopped()
-            assertTrue(awaitCondition(timeoutMs = 1_500) { attempts.get() == 2 && !ctrl.isSkipInFlight })
+            assertTrue(awaitCondition(timeoutMs = 1_500) { attempts.get() == 1 && !ctrl.isSkipInFlight })
             // Audience leaves while stopped and waiting for recovery -> recovery must be cancelled.
             audiencePresent.set(false)
             ctrl.autoPause()
             Thread.sleep(350)
-            assertEquals(2, attempts.get(), "cancelled recoveryJob must not probe upstream with zero audience")
+            assertEquals(1, attempts.get(), "cancelled recoveryJob must not probe upstream with zero audience")
         } finally {
             ctrl.cancelBackgroundJobs()
             PluginManager.musicSources -= source
@@ -2964,7 +2908,6 @@ class ServerPlaybackControllerTest {
         }
         PluginManager.musicSources += srcB
         SourceUpstreamGuard.recordRateLimit(sourceA, SourceOperationBucket.PLAYBACK)
-        SourceUpstreamGuard.recordRateLimit(sourceA, SourceOperationBucket.PLAYBACK)
         try {
             val queue = TrackQueue()
             queue.enqueueUser(SAMPLE_TRACK.copy { id = "a-1"; sourceId = sourceA })
@@ -2974,9 +2917,7 @@ class ServerPlaybackControllerTest {
                 queue = queue,
                 eventBus = EventBusImpl(),
                 hasAudience = { false },
-            ).apply {
-                graceRetryDelayMs = 10L
-            }
+            )
 
             ctrl.startNextIfStopped()
             assertTrue(awaitCondition(timeoutMs = 1_500) { SourceUpstreamGuard.isOpen(sourceB, SourceOperationBucket.PLAYBACK) && !ctrl.isSkipInFlight })

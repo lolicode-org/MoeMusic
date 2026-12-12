@@ -23,10 +23,10 @@ internal enum class SourceOperationBucket {
  * Bilibili `-412` captcha triggers on search) cools down searches for that source without
  * interrupting active playback or autoplay from the same source.
  *
- * Requires [tripThreshold] consecutive rate-limit hits within [strikeWindowMs] before opening
- * the breaker from a healthy state, reducing false-positive interruptions (such as sporadic
- * anti-bot glitches) on single-source servers. Once open, failed half-open probes after cooldown
- * expiry immediately re-open with exponential backoff up to [maxCooldownMs].
+ * Opens immediately on an upstream rate-limit rejection with a short base cooldown
+ * ([DEFAULT_BASE_COOLDOWN_MS] = 15s) and doubles on failed half-open probes up to
+ * [DEFAULT_MAX_COOLDOWN_MS] (5m). Platform-specific single retries (for example sporadic
+ * anti-bot glitches) belong inside each source plugin, not in core.
  */
 internal class SourceUpstreamGuard(
     @Volatile
@@ -35,10 +35,6 @@ internal class SourceUpstreamGuard(
     internal var baseCooldownMs: Long = DEFAULT_BASE_COOLDOWN_MS,
     @Volatile
     internal var maxCooldownMs: Long = DEFAULT_MAX_COOLDOWN_MS,
-    @Volatile
-    internal var tripThreshold: Int = DEFAULT_TRIP_THRESHOLD,
-    @Volatile
-    internal var strikeWindowMs: Long = DEFAULT_STRIKE_WINDOW_MS,
 ) {
     private val logger = LoggerFactory.getLogger(SourceUpstreamGuard::class.java)
 
@@ -48,18 +44,10 @@ internal class SourceUpstreamGuard(
     )
 
     private data class BreakerState(
-        val strikesInWindow: Int,
-        val lastStrikeNanos: Long,
-        val openStreak: Int,
+        val consecutiveRateLimits: Int,
         val openUntilNanos: Long,
         val lastReason: String?,
     )
-
-    private enum class RecordOutcome {
-        GRACE_STRIKE,
-        OPENED,
-        ALREADY_OPEN,
-    }
 
     private val breakers = ConcurrentHashMap<BreakerKey, BreakerState>()
 
@@ -69,7 +57,7 @@ internal class SourceUpstreamGuard(
         nowNanos: Long = clockNanos(),
     ): Boolean {
         val state = breakers[BreakerKey(sourceId, bucket)] ?: return false
-        return state.openStreak > 0 && state.openUntilNanos - nowNanos > 0L
+        return state.openUntilNanos - nowNanos > 0L
     }
 
     fun remainingCooldownMs(
@@ -78,7 +66,6 @@ internal class SourceUpstreamGuard(
         nowNanos: Long = clockNanos(),
     ): Long {
         val state = breakers[BreakerKey(sourceId, bucket)] ?: return 0L
-        if (state.openStreak <= 0) return 0L
         val remainingNanos = state.openUntilNanos - nowNanos
         return if (remainingNanos > 0L) (remainingNanos + 999_999L) / 1_000_000L else 0L
     }
@@ -105,13 +92,10 @@ internal class SourceUpstreamGuard(
     /**
      * Records an upstream rate-limit rejection for [sourceId] in [bucket].
      *
-     * From a healthy state, the first `tripThreshold - 1` hits inside [strikeWindowMs] are
-     * recorded as grace strikes without opening the breaker (returning `0L`). Once [tripThreshold]
-     * hits accumulate within the window, the breaker opens for [baseCooldownMs].
-     *
      * Concurrent in-flight failures arriving while the breaker is already open do not
      * escalate the backoff count; only a failed half-open probe after cooldown expiry
-     * doubles the backoff duration up to [maxCooldownMs].
+     * doubles the backoff duration up to [maxCooldownMs]. Prolonged idle periods beyond
+     * [maxCooldownMs] after cooldown expiry reset the streak back to 1.
      */
     fun recordRateLimit(
         sourceId: String,
@@ -121,106 +105,51 @@ internal class SourceUpstreamGuard(
         nowNanos: Long = clockNanos(),
     ): Long {
         val key = BreakerKey(sourceId, bucket)
-        val effectiveThreshold = tripThreshold.coerceAtLeast(1)
-        val windowMs = strikeWindowMs.coerceAtLeast(0L)
-        val strikeWindowNanos = windowMs * 1_000_000L
-        val staleHalfOpenNanos = maxOf(maxCooldownMs.coerceAtLeast(0L), windowMs) * 1_000_000L
+        val staleHalfOpenNanos = maxCooldownMs.coerceAtLeast(baseCooldownMs.coerceAtLeast(0L)) * 1_000_000L
         val normalizedReason = reason?.trim()?.takeIf { it.isNotEmpty() }
             ?: "no diagnostic detail provided by source"
 
         var appliedCooldownMs = 0L
-        var outcome = RecordOutcome.GRACE_STRIKE
-        var newStreak = 0
-        var newStrikes = 0
+        var newlyTripped = false
+        var newConsecutive = 0
 
         breakers.compute(key) { _, existing ->
-            if (existing != null && existing.openStreak > 0 && existing.openUntilNanos - nowNanos > 0L) {
+            if (existing != null && existing.openUntilNanos - nowNanos > 0L) {
                 appliedCooldownMs = ((existing.openUntilNanos - nowNanos) + 999_999L) / 1_000_000L
-                newStreak = existing.openStreak
-                newStrikes = existing.strikesInWindow
-                outcome = RecordOutcome.ALREADY_OPEN
+                newConsecutive = existing.consecutiveRateLimits
                 return@compute existing.copy(lastReason = normalizedReason)
             }
-
-            if (existing != null && existing.openStreak > 0) {
-                val elapsedSinceExpiryNanos = nowNanos - existing.openUntilNanos
-                if (elapsedSinceExpiryNanos in 0L..staleHalfOpenNanos) {
-                    val nextStreak = existing.openStreak + 1
-                    val cooldownMs = computeBackoffMs(nextStreak)
-                    appliedCooldownMs = cooldownMs
-                    newStreak = nextStreak
-                    newStrikes = effectiveThreshold
-                    outcome = RecordOutcome.OPENED
-                    return@compute BreakerState(
-                        strikesInWindow = effectiveThreshold,
-                        lastStrikeNanos = nowNanos,
-                        openStreak = nextStreak,
-                        openUntilNanos = nowNanos + cooldownMs * 1_000_000L,
-                        lastReason = normalizedReason,
-                    )
-                }
-            }
-
-            val priorStrikes = if (
+            val nextConsecutive = if (
                 existing != null &&
-                existing.openStreak == 0 &&
-                (nowNanos - existing.lastStrikeNanos) in 0L..strikeWindowNanos
+                (nowNanos - existing.openUntilNanos) in 0L..staleHalfOpenNanos
             ) {
-                existing.strikesInWindow
+                existing.consecutiveRateLimits + 1
             } else {
-                0
+                1
             }
-            val nextStrikes = priorStrikes + 1
-            newStrikes = nextStrikes
-            if (nextStrikes >= effectiveThreshold) {
-                val cooldownMs = computeBackoffMs(1)
-                appliedCooldownMs = cooldownMs
-                newStreak = 1
-                outcome = RecordOutcome.OPENED
-                BreakerState(
-                    strikesInWindow = nextStrikes,
-                    lastStrikeNanos = nowNanos,
-                    openStreak = 1,
-                    openUntilNanos = nowNanos + cooldownMs * 1_000_000L,
-                    lastReason = normalizedReason,
-                )
-            } else {
-                appliedCooldownMs = 0L
-                newStreak = 0
-                outcome = RecordOutcome.GRACE_STRIKE
-                BreakerState(
-                    strikesInWindow = nextStrikes,
-                    lastStrikeNanos = nowNanos,
-                    openStreak = 0,
-                    openUntilNanos = 0L,
-                    lastReason = normalizedReason,
-                )
-            }
+            val cooldownMs = computeBackoffMs(nextConsecutive)
+            appliedCooldownMs = cooldownMs
+            newConsecutive = nextConsecutive
+            newlyTripped = true
+            BreakerState(
+                consecutiveRateLimits = nextConsecutive,
+                openUntilNanos = nowNanos + cooldownMs * 1_000_000L,
+                lastReason = normalizedReason,
+            )
         }
 
-        when (outcome) {
-            RecordOutcome.OPENED -> logger.warn(
+        if (newlyTripped) {
+            logger.warn(
                 "Upstream rate-limit circuit breaker opened: source='{}' bucket={} op={} streak={} cooldownMs={} reason={}",
                 sourceId,
                 bucket,
                 operation,
-                newStreak,
+                newConsecutive,
                 appliedCooldownMs,
                 normalizedReason,
             )
-
-            RecordOutcome.GRACE_STRIKE -> logger.warn(
-                "Upstream rate-limit hit (grace strike {}/{}, breaker still closed): source='{}' bucket={} op={} windowMs={} reason={}",
-                newStrikes,
-                effectiveThreshold,
-                sourceId,
-                bucket,
-                operation,
-                windowMs,
-                normalizedReason,
-            )
-
-            RecordOutcome.ALREADY_OPEN -> logger.debug(
+        } else {
+            logger.debug(
                 "Upstream rate-limit hit while circuit breaker already open: source='{}' bucket={} op={} remainingMs={} reason={}",
                 sourceId,
                 bucket,
@@ -235,20 +164,11 @@ internal class SourceUpstreamGuard(
     fun recordSuccess(sourceId: String, bucket: SourceOperationBucket) {
         val removed = breakers.remove(BreakerKey(sourceId, bucket))
         if (removed != null) {
-            if (removed.openStreak > 0) {
-                logger.info(
-                    "Upstream rate-limit circuit breaker closed after probe success: source='{}' bucket={}",
-                    sourceId,
-                    bucket,
-                )
-            } else {
-                logger.debug(
-                    "Upstream rate-limit grace strike cleared after success: source='{}' bucket={} previousStrikes={}",
-                    sourceId,
-                    bucket,
-                    removed.strikesInWindow,
-                )
-            }
+            logger.info(
+                "Upstream rate-limit circuit breaker closed after probe success: source='{}' bucket={}",
+                sourceId,
+                bucket,
+            )
         }
     }
 
@@ -267,8 +187,6 @@ internal class SourceUpstreamGuard(
         clockNanos = System::nanoTime
         baseCooldownMs = DEFAULT_BASE_COOLDOWN_MS
         maxCooldownMs = DEFAULT_MAX_COOLDOWN_MS
-        tripThreshold = DEFAULT_TRIP_THRESHOLD
-        strikeWindowMs = DEFAULT_STRIKE_WINDOW_MS
     }
 
     private fun computeBackoffMs(consecutive: Int): Long {
@@ -286,8 +204,6 @@ internal class SourceUpstreamGuard(
         internal const val COOLDOWN_ERROR_KEY: String = "error.moemusic.source.cooldown"
         internal const val DEFAULT_BASE_COOLDOWN_MS: Long = 15_000L
         internal const val DEFAULT_MAX_COOLDOWN_MS: Long = 300_000L
-        internal const val DEFAULT_TRIP_THRESHOLD: Int = 2
-        internal const val DEFAULT_STRIKE_WINDOW_MS: Long = 30_000L
 
         internal val shared: SourceUpstreamGuard = SourceUpstreamGuard()
 
@@ -307,18 +223,6 @@ internal class SourceUpstreamGuard(
             get() = shared.maxCooldownMs
             set(value) {
                 shared.maxCooldownMs = value
-            }
-
-        internal var tripThreshold: Int
-            get() = shared.tripThreshold
-            set(value) {
-                shared.tripThreshold = value
-            }
-
-        internal var strikeWindowMs: Long
-            get() = shared.strikeWindowMs
-            set(value) {
-                shared.strikeWindowMs = value
             }
 
         fun rateLimitMessage(): LocalizedText = LocalizedText.key(RATE_LIMIT_ERROR_KEY)
