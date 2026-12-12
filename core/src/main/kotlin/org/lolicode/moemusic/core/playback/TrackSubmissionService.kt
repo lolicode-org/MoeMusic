@@ -167,35 +167,35 @@ class TrackSubmissionService(
             throw SourceException(SourceUpstreamGuard.cooldownMessage(remainingCooldownMs))
         }
         val key = TrackInfoFlightKey(source.id, trackId, submitter?.id)
-        val result = try {
-            trackInfoSingleflight.execute(key) {
+        return trackInfoSingleflight.execute(key) {
+            val result = try {
                 source.getTrackInfo(trackId, submitter)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                    SourceUpstreamGuard.recordRateLimit(
+                        sourceId = source.id,
+                        bucket = SourceOperationBucket.PLAYBACK,
+                        operation = "getTrackInfo",
+                        reason = SourceUpstreamGuard.describeFailure(e, "trackId='$trackId'"),
+                    )
+                }
+                throw e
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                SourceUpstreamGuard.recordRateLimit(
-                    sourceId = source.id,
-                    bucket = SourceOperationBucket.PLAYBACK,
-                    operation = "getTrackInfo",
-                    reason = SourceUpstreamGuard.describeFailure(e, "trackId='$trackId'"),
-                )
+            when (result) {
+                is UserResult.Success -> SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
+                is UserResult.Error -> if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
+                    SourceUpstreamGuard.recordRateLimit(
+                        sourceId = source.id,
+                        bucket = SourceOperationBucket.PLAYBACK,
+                        operation = "getTrackInfo",
+                        reason = "trackId='$trackId' | source returned error.moemusic.source.rate_limit",
+                    )
+                }
             }
-            throw e
+            result
         }
-        when (result) {
-            is UserResult.Success -> SourceUpstreamGuard.recordSuccess(source.id, SourceOperationBucket.PLAYBACK)
-            is UserResult.Error -> if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
-                SourceUpstreamGuard.recordRateLimit(
-                    sourceId = source.id,
-                    bucket = SourceOperationBucket.PLAYBACK,
-                    operation = "getTrackInfo",
-                    reason = "trackId='$trackId' | source returned error.moemusic.source.rate_limit",
-                )
-            }
-        }
-        return result
     }
 
     private suspend fun resolveSelectionGuarded(

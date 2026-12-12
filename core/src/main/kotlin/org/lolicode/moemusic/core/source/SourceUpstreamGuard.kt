@@ -46,7 +46,6 @@ internal class SourceUpstreamGuard(
     private data class BreakerState(
         val consecutiveRateLimits: Int,
         val openUntilNanos: Long,
-        val lastReason: String?,
     )
 
     private val breakers = ConcurrentHashMap<BreakerKey, BreakerState>()
@@ -117,7 +116,7 @@ internal class SourceUpstreamGuard(
             if (existing != null && existing.openUntilNanos - nowNanos > 0L) {
                 appliedCooldownMs = ((existing.openUntilNanos - nowNanos) + 999_999L) / 1_000_000L
                 newConsecutive = existing.consecutiveRateLimits
-                return@compute existing.copy(lastReason = normalizedReason)
+                return@compute existing
             }
             val nextConsecutive = if (
                 existing != null &&
@@ -134,7 +133,6 @@ internal class SourceUpstreamGuard(
             BreakerState(
                 consecutiveRateLimits = nextConsecutive,
                 openUntilNanos = nowNanos + cooldownMs * 1_000_000L,
-                lastReason = normalizedReason,
             )
         }
 
@@ -246,9 +244,10 @@ internal class SourceUpstreamGuard(
             isRateLimitMessage(message) || isCooldownMessage(message)
 
         /**
-         * Builds an operator-facing diagnostic summary from [error], filtering out redundant
-         * localization-key-only messages from [UserFacingException] so server logs highlight the
-         * actual upstream HTTP status, API business code, or root cause.
+         * Builds an operator-facing diagnostic summary from [error], omitting redundant outer
+         * localization-key messages when a deeper `cause` is present (or for generic
+         * [SourceRateLimitException]) while preserving standalone [UserFacingException] messages
+         * such as VIP / unavailable track reasons.
          */
         fun describeFailure(error: Throwable, context: String? = null): String {
             val details = mutableListOf<String>()
@@ -256,9 +255,11 @@ internal class SourceUpstreamGuard(
             var current: Throwable? = error
             while (current != null && seen.add(current)) {
                 val rawMessage = current.message?.trim().orEmpty()
-                val isOpaqueKeyOnly = current is UserFacingException && rawMessage == current.userMessage.debugString()
+                val isRedundantKeyOnly = current is UserFacingException &&
+                    rawMessage == current.userMessage.debugString() &&
+                    (current is SourceRateLimitException || current.cause != null)
                 when {
-                    rawMessage.isNotEmpty() && !isOpaqueKeyOnly ->
+                    rawMessage.isNotEmpty() && !isRedundantKeyOnly ->
                         details += "${current.javaClass.simpleName}: $rawMessage"
 
                     current !is UserFacingException ->

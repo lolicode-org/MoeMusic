@@ -10,7 +10,9 @@ import kotlinx.coroutines.yield
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.lolicode.moemusic.api.LocalizedText
+import org.lolicode.moemusic.api.SourceException
 import org.lolicode.moemusic.api.SourceRateLimitException
+import org.lolicode.moemusic.api.TrackUnavailableException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -110,11 +112,33 @@ class SourceUpstreamGuardTest {
         val described = SourceUpstreamGuard.describeFailure(withCause, "track='Test' (id=1)")
         assertTrue(described.contains("track='Test' (id=1)"))
         assertTrue(described.contains("NCM code=-460: cheating"))
-        assertFalse(described.contains("key(error.moemusic.source.rate_limit)"))
+        assertFalse(described.contains("error.moemusic.source.rate_limit"))
 
         val bare = SourceRateLimitException()
         val describedBare = SourceUpstreamGuard.describeFailure(bare)
         assertTrue(describedBare.contains("no upstream cause/detail attached"))
+
+        val unavailable = TrackUnavailableException(LocalizedText.key("error.moemusic.ncm.resolve.vip_required"))
+        val describedUnavailable = SourceUpstreamGuard.describeFailure(unavailable)
+        assertTrue(
+            describedUnavailable.contains("error.moemusic.ncm.resolve.vip_required"),
+            "standalone UserFacingException without cause must retain its message, got: $describedUnavailable",
+        )
+
+        val plainSourceError = SourceException(LocalizedText.plain("custom unavailable detail"))
+        val describedPlain = SourceUpstreamGuard.describeFailure(plainSourceError)
+        assertTrue(
+            describedPlain.contains("custom unavailable detail"),
+            "plain UserFacingException without cause must retain its message, got: $describedPlain",
+        )
+
+        val wrappedSourceError = SourceException(
+            LocalizedText.key("error.moemusic.ncm.request_failed", 500),
+            IllegalStateException("NCM HTTP 500"),
+        )
+        val describedWrapped = SourceUpstreamGuard.describeFailure(wrappedSourceError)
+        assertTrue(describedWrapped.contains("NCM HTTP 500"))
+        assertFalse(describedWrapped.contains("error.moemusic.ncm.request_failed"))
     }
 
     @Test

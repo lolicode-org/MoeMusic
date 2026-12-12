@@ -1195,7 +1195,9 @@ class ServerPlaybackController internal constructor(
                     is UserResult.Success -> result.value
                     is UserResult.Error -> {
                         synchronized(stateLock) {
-                            inFlightNextTrack = null
+                            if (inFlightNextTrack === next) {
+                                inFlightNextTrack = null
+                            }
                         }
                         val failureMessage = result.message
                         val isRateLimited = SourceUpstreamGuard.isRateLimitOrCooldownMessage(failureMessage)

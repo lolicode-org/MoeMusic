@@ -128,71 +128,66 @@ class SearchServiceImpl(
             offset = effectiveQuery.offset,
         )
 
-        val result = try {
-            searchSingleflight.execute(flightKey) {
-                resolvedSource.search(effectiveQuery, submitter)
+        val result = searchSingleflight.execute(flightKey) {
+            try {
+                when (val outcome = resolvedSource.search(effectiveQuery, submitter)) {
+                    is UserResult.Success -> {
+                        SourceUpstreamGuard.recordSuccess(resolvedSource.id, SourceOperationBucket.SEARCH)
+                        outcome
+                    }
+                    is UserResult.Error -> {
+                        if (SourceUpstreamGuard.isRateLimitMessage(outcome.message)) {
+                            SourceUpstreamGuard.recordRateLimit(
+                                sourceId = resolvedSource.id,
+                                bucket = SourceOperationBucket.SEARCH,
+                                operation = "search",
+                                reason = "query='${effectiveQuery.query}' | source returned error.moemusic.source.rate_limit",
+                            )
+                        }
+                        outcome
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (SourceUpstreamGuard.isRateLimitFailure(e)) {
+                    SourceUpstreamGuard.recordRateLimit(
+                        sourceId = resolvedSource.id,
+                        bucket = SourceOperationBucket.SEARCH,
+                        operation = "search",
+                        reason = SourceUpstreamGuard.describeFailure(e, "query='${effectiveQuery.query}'"),
+                    )
+                } else if (UserFacingErrors.isExpected(e)) {
+                    logger.warn(
+                        "Search failed for source '{}' (query='{}'): {}",
+                        resolvedSource.id,
+                        effectiveQuery.query,
+                        SourceUpstreamGuard.describeFailure(e),
+                    )
+                } else {
+                    logger.error(
+                        "Unexpected error during search for source '{}' (query='{}'): {}",
+                        resolvedSource.id,
+                        effectiveQuery.query,
+                        e.message,
+                        e,
+                    )
+                }
+                UserResult.Error(UserFacingErrors.classify(e))
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (SourceUpstreamGuard.isRateLimitFailure(e)) {
-                SourceUpstreamGuard.recordRateLimit(
-                    sourceId = resolvedSource.id,
-                    bucket = SourceOperationBucket.SEARCH,
-                    operation = "search",
-                    reason = SourceUpstreamGuard.describeFailure(e, "query='${effectiveQuery.query}'"),
-                )
-            } else if (UserFacingErrors.isExpected(e)) {
-                logger.warn(
-                    "Search failed for source '{}' (query='{}'): {}",
-                    resolvedSource.id,
-                    effectiveQuery.query,
-                    SourceUpstreamGuard.describeFailure(e),
-                )
-            } else {
-                logger.error(
-                    "Unexpected error during search for source '{}' (query='{}'): {}",
-                    resolvedSource.id,
-                    effectiveQuery.query,
-                    e.message,
-                    e,
-                )
-            }
-            return complete(
+        }
+
+        val searchResult = when (result) {
+            is UserResult.Success -> result.value
+            is UserResult.Error -> return complete(
                 effectiveQuery,
                 entries = emptyList(),
                 total = 0,
                 hasMore = false,
                 sourceId = resolvedSource.id,
-                failure = UserFacingErrors.classify(e),
+                failure = result.message,
                 submitter = submitter,
             )
-        }
-
-        val searchResult = when (result) {
-            is UserResult.Success -> {
-                SourceUpstreamGuard.recordSuccess(resolvedSource.id, SourceOperationBucket.SEARCH)
-                result.value
-            }
-            is UserResult.Error -> {
-                if (SourceUpstreamGuard.isRateLimitMessage(result.message)) {
-                    SourceUpstreamGuard.recordRateLimit(
-                        sourceId = resolvedSource.id,
-                        bucket = SourceOperationBucket.SEARCH,
-                        operation = "search",
-                        reason = "query='${effectiveQuery.query}' | source returned error.moemusic.source.rate_limit",
-                    )
-                }
-                return complete(
-                    effectiveQuery,
-                    entries = emptyList(),
-                    total = 0,
-                    hasMore = false,
-                    sourceId = resolvedSource.id,
-                    failure = result.message,
-                    submitter = submitter,
-                )
-            }
         }
 
         val page = searchResult.entries
